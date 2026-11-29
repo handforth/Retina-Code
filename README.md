@@ -1,5 +1,10 @@
-# Retina-Code
-A code editor for Mac, with nostalgic LCD font rendering of the 2013 MacBook era
+<h1>
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<img src="https://github.com/user-attachments/assets/9c477389-9086-42c9-a3b7-1515ad734e76" alt="" width="32" /><br />
+  Retina-Code
+</h1>
+A code editor for Mac, with nostalgic LCD font rendering of the 2013 MacBook era.
+
+# Features
 
 ## 50+ languages supported
 <img width="631" height="476" alt="image" src="https://github.com/user-attachments/assets/58f03a94-316d-433f-a5c5-8b76617abe5d" />
@@ -53,6 +58,8 @@ Run `./build.sh` in the project's root directory.
 If macOS blocks the first launch, go to System Settings -> Privacy & Security and choose Open Anyway
 
 Report any issues you have, bugs, or feature requests please! :D
+
+NOTE: (Windows/Linux support coming soon with QT6 version)
 
 ## Disclaimers
 All theme credits and licenses are in THEME_CREDITS.txt.
