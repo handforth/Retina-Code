@@ -3,6 +3,8 @@
   Retina-Code<br />
   <a href="https://github.com/sackboy19/Retina-Code/stargazers"><img src="https://img.shields.io/github/stars/sackboy19/Retina-Code?style=flat&amp;label=%E2%98%85%20Stars&amp;labelColor=24292f&amp;color=67b717" alt="GitHub stars" /></a>
   <a href="https://github.com/sackboy19/Retina-Code/releases/latest"><img src="https://img.shields.io/github/v/release/sackboy19/Retina-Code?style=flat&amp;logo=apple&amp;logoColor=white&amp;label=macOS&amp;labelColor=24292f&amp;color=67b717" alt="Latest Mac release" /></a>
+  <img src="https://img.shields.io/badge/Windows-not%20yet-484f58?style=flat&amp;labelColor=24292f&amp;logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMGg3djdIMHpNOSAwaDd2N0g5ek0wIDloN3Y3SDB6TTkgOWg3djdIOXoiLz48L3N2Zz4%3D" alt="Windows not yet" />
+<img src="https://img.shields.io/badge/Linux-not%20yet-484f58?style=flat&amp;labelColor=24292f&amp;logo=linux&amp;logoColor=white" alt="Linux not yet" />
 </h1>
 
 
