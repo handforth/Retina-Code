@@ -10,9 +10,8 @@
 
 A code editor for Mac, with nostalgic LCD font rendering of the 2013 MacBook era.
 
-# Features
 
-## 50+ languages supported
+## 50+ languages
 <img width="631" height="476" alt="image" src="https://github.com/user-attachments/assets/58f03a94-316d-433f-a5c5-8b76617abe5d" />
 
 ## Vim mode
