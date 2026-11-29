@@ -1,8 +1,8 @@
 #pragma once
 
 // The text of one document: its UTF-16 units, where each line starts, the lexer state at the end of every line, and
-// the undo history. Every change goes through replace_text(), which keeps the lines and lexer states in step with
-// the units. A buffer starts with set_text().
+// the undo history. Every change goes through replace_text(), or replace_texts() for many at once, which keep the
+// lines and lexer states in step with the units. A buffer starts with set_text().
 //
 // Lines are separated by '\n' alone. The file layer turns other line endings into '\n' when it loads a file.
 //
@@ -72,6 +72,19 @@ void set_text_language(TextBuffer &text, Language language);
 
 // Replaces the units in [start, start + length) with inserted, and records the change for undo.
 void replace_text(TextBuffer &text, uint32_t start, uint32_t length, std::u16string_view inserted);
+
+// One of several edits made at once: the units at [start, start + length) become inserted, which mustn't point into
+// the buffer.
+struct TextEdit {
+    uint32_t start, length;
+    std::u16string_view inserted;
+};
+
+// Makes edits as one undo step, in one pass over the units and lines however many there are, as for typing at many
+// cursors or replacing every match. They're at offsets in the text as it is, in order and apart: each starts at or
+// after the end of the one before. Undoing the step puts the caret back at caret, and undo and redo of it take one
+// pass too.
+void replace_texts(TextBuffer &text, const std::vector<TextEdit> &edits, uint32_t caret);
 
 // Marks [start, start + length) as changed without changing its text, as QTextDocumentPrivate::documentChange does
 // when a line's formats or the text being composed in it change. The range grows to cover the old one and this one.

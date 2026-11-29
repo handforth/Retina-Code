@@ -99,7 +99,7 @@ static uint32_t lex_state_index(TextBuffer &text, const LexState &state, uint32_
 }
 
 // Drops the states no line ends in any more, so editing can't grow lex_states without limit. The state a text starts
-// in stays at index 0.
+// in stays at index 0. Lines that edits made at once haven't lexed yet have no state, and keep none.
 static void drop_unused_lex_states(TextBuffer &text)
 {
     const uint32_t DROPPED = UINT32_MAX;
@@ -107,8 +107,10 @@ static void drop_unused_lex_states(TextBuffer &text)
     // Mark the states in use with 0, then move them down over the dropped ones and note where each one went.
     std::vector<uint32_t> new_indexes(text.lex_states.size(), DROPPED);
     new_indexes[0] = 0;
-    for (const TextLine &line : text.lines)
-        new_indexes[line.end_state] = 0;
+    for (const TextLine &line : text.lines) {
+        if (line.end_state != NOT_LEXED)
+            new_indexes[line.end_state] = 0;
+    }
 
     uint32_t kept = 0;
     text.lex_state_indexes.clear();
@@ -123,15 +125,18 @@ static void drop_unused_lex_states(TextBuffer &text)
     }
 
     text.lex_states.resize(kept);
-    for (TextLine &line : text.lines)
-        line.end_state = new_indexes[line.end_state];
+    for (TextLine &line : text.lines) {
+        if (line.end_state != NOT_LEXED)
+            line.end_state = new_indexes[line.end_state];
+    }
 
     text.lex_state_limit = kept * 2 > LEX_STATE_LIMIT_MINIMUM ? kept * 2 : LEX_STATE_LIMIT_MINIMUM;
 }
 
 // Lexes from first_line on. Every line through last_changed_line is lexed; after that, lexing stops at the first line
-// that ends in the same state as before, because the lines after it then lex as they did before.
-static void lex_lines(TextBuffer &text, uint32_t first_line, uint32_t last_changed_line)
+// that ends in the same state as before, because the lines after it then lex as they did before. Returns the last
+// line lexed.
+static uint32_t lex_lines(TextBuffer &text, uint32_t first_line, uint32_t last_changed_line)
 {
     // Plain text is lexed as C, so typing rules still know where its quotes and comments are.
     Language language = text.language == Language::Plain ? Language::C : text.language;
@@ -154,6 +159,7 @@ static void lex_lines(TextBuffer &text, uint32_t first_line, uint32_t last_chang
 
     if (text.lex_states.size() >= text.lex_state_limit)
         drop_unused_lex_states(text);
+    return last_line;
 }
 
 //
@@ -250,6 +256,88 @@ static void change_text(TextBuffer &text, uint32_t start, uint32_t length, std::
     lex_lines(text, first_line, first_line + inserted_line_count);
 }
 
+// Makes edits that are in order and apart, at offsets in the text as it is, in one pass however many there are: the
+// units move once, the line starts after the first edit are made again once, and each edit's lines are lexed.
+// Recording the edits for undo is up to the caller.
+static void change_texts(TextBuffer &text, const std::vector<TextEdit> &edits)
+{
+    size_t count = edits.size();
+    int64_t growth = 0;
+    for (const TextEdit &edit : edits)
+        growth += int64_t(edit.inserted.size()) - int64_t(edit.length);
+
+    // The units between two edits move by how much the edits before them changed the length. Those that move left go
+    // first, from the left, then those that move right, from the right, so none lands on units that haven't moved
+    // yet. The inserted units go into the gaps that leaves.
+    size_t old_size = text.units.size(), new_size = size_t(int64_t(old_size) + growth);
+    if (new_size > old_size)
+        text.units.resize(new_size);
+    char16_t *units = text.units.data();
+    int64_t shift = 0;
+    for (size_t index = 0; index < count; ++index) {
+        shift += int64_t(edits[index].inserted.size()) - int64_t(edits[index].length);
+        size_t from = edits[index].start + edits[index].length, to = index + 1 < count ? edits[index + 1].start : old_size;
+        if (shift < 0)
+            memmove(units + from + shift, units + from, (to - from) * sizeof(char16_t));
+    }
+    for (size_t index = count; index-- > 0;) {
+        size_t from = edits[index].start + edits[index].length, to = index + 1 < count ? edits[index + 1].start : old_size;
+        if (shift > 0)
+            memmove(units + from + shift, units + from, (to - from) * sizeof(char16_t));
+        shift -= int64_t(edits[index].inserted.size()) - int64_t(edits[index].length);
+    }
+    for (const TextEdit &edit : edits) {
+        memcpy(units + edit.start + shift, edit.inserted.data(), edit.inserted.size() * sizeof(char16_t));
+        shift += int64_t(edit.inserted.size()) - int64_t(edit.length);
+    }
+    if (new_size < old_size)
+        text.units.resize(new_size);
+
+    // Every '\n' the edits kept or inserted ends a line. A kept '\n' keeps the end state of the line it ended, which
+    // lexing compares against to know where it can stop; a line an inserted '\n' ends has none yet.
+    uint32_t first_line = line_of_offset(text, edits[0].start);
+    uint32_t old_line = first_line + 1, old_count = uint32_t(text.lines.size());
+    std::vector<TextLine> lines;
+    lines.push_back({text.lines[first_line].start, NOT_LEXED});
+    shift = 0;
+    for (const TextEdit &edit : edits) {
+        for (; old_line < old_count && text.lines[old_line].start <= edit.start; ++old_line) {
+            lines.back().end_state = text.lines[old_line - 1].end_state;
+            lines.push_back({uint32_t(text.lines[old_line].start + shift), NOT_LEXED});
+        }
+        while (old_line < old_count && text.lines[old_line].start <= edit.start + edit.length)
+            old_line += 1;
+        for (uint32_t at = 0; at < edit.inserted.size(); ++at) {
+            if (edit.inserted[at] == u'\n')
+                lines.push_back({uint32_t(edit.start + shift + at + 1), NOT_LEXED});
+        }
+        shift += int64_t(edit.inserted.size()) - int64_t(edit.length);
+    }
+    for (; old_line < old_count; ++old_line) {
+        lines.back().end_state = text.lines[old_line - 1].end_state;
+        lines.push_back({uint32_t(text.lines[old_line].start + shift), NOT_LEXED});
+    }
+    lines.back().end_state = text.lines[old_count - 1].end_state;
+    text.lines.resize(first_line);
+    text.lines.insert(text.lines.end(), lines.begin(), lines.end());
+
+    // The change covers the first edit through the last.
+    uint32_t span = edits[count - 1].start + edits[count - 1].length - edits[0].start;
+    note_changed_range(text.changed, edits[0].start, span, uint32_t(int64_t(span) + growth));
+
+    // Each edit's lines are lexed, from its first through the last '\n' it inserted, unless lexing for an edit before
+    // it already went past them.
+    uint32_t lexed_end = 0;
+    shift = 0;
+    for (const TextEdit &edit : edits) {
+        uint32_t line = line_of_offset(text, uint32_t(edit.start + shift));
+        uint32_t last_line = line + count_line_breaks(edit.inserted);
+        shift += int64_t(edit.inserted.size()) - int64_t(edit.length);
+        if (last_line >= lexed_end)
+            lexed_end = lex_lines(text, line > lexed_end ? line : lexed_end, last_line) + 1;
+    }
+}
+
 void set_text(TextBuffer &text, std::u16string_view units, Language language)
 {
     text.units.clear();
@@ -296,13 +384,22 @@ static bool has_line_break(std::u16string_view units)
     return units.find(u'\n') != std::u16string_view::npos;
 }
 
+static std::u16string_view removed_units(const TextBuffer &text, const UndoRecord &record)
+{
+    return std::u16string_view(text.undo_text.data() + record.text_at, record.removed_length);
+}
+
+static std::u16string_view inserted_units(const TextBuffer &text, const UndoRecord &record)
+{
+    return std::u16string_view(text.undo_text.data() + record.text_at + record.removed_length, record.inserted_length);
+}
+
 // Extends the newest change with one that goes on from it: typing on at the end of what it inserted, or Delete at
 // the start of what it removed or Backspace just before it. Typing also goes on from a group, as after a bracket that
 // closes itself, so undo takes back the pair and what was typed in it together. Nothing goes on across a line break.
 static bool merge_undo_record(TextBuffer &text, UndoRecord &last, uint32_t start, std::u16string_view removed, std::u16string_view inserted)
 {
-    std::u16string_view last_removed(text.undo_text.data() + last.text_at, last.removed_length);
-    std::u16string_view last_inserted(text.undo_text.data() + last.text_at + last.removed_length, last.inserted_length);
+    std::u16string_view last_removed = removed_units(text, last), last_inserted = inserted_units(text, last);
     uint32_t removed_length = uint32_t(removed.size());
     bool typing = removed.empty() && !inserted.empty() && last.inserted_length && !has_line_break(last_inserted) && !has_line_break(inserted);
     bool deleting = inserted.empty() && !last.inserted_length && !last.grouped && !has_line_break(last_removed) && !has_line_break(removed);
@@ -374,6 +471,25 @@ void replace_text(TextBuffer &text, uint32_t start, uint32_t length, std::u16str
         note_whether_modified(text);
 }
 
+// The history records the edits as if made one at a time from the first, each at its offset once the ones before it
+// are made, so the step is the same as those single edits and undo can take it back either way. The removed units go
+// in before the change overwrites them.
+void replace_texts(TextBuffer &text, const std::vector<TextEdit> &edits, uint32_t caret)
+{
+    if (edits.empty())
+        return;
+
+    begin_undo_group(text, caret);
+    int64_t shift = 0;
+    for (const TextEdit &edit : edits) {
+        if (edit.length || !edit.inserted.empty())
+            record_change(text, uint32_t(edit.start + shift), std::u16string_view(text.units.data() + edit.start, edit.length), edit.inserted);
+        shift += int64_t(edit.inserted.size()) - int64_t(edit.length);
+    }
+    change_texts(text, edits);
+    end_undo_group(text);
+}
+
 void begin_undo_group(TextBuffer &text, uint32_t caret)
 {
     if (text.undo_group_depth == 0) {
@@ -406,6 +522,18 @@ void join_undo_steps(TextBuffer &text, uint32_t first, uint32_t last, uint32_t c
         text.undo_records[index].continues = true;
 }
 
+// A step whose records each start at or after the end of what the one before inserted, as replace_texts and typing on
+// record them, is the same as edits made at once, so undo and redo make it in one pass.
+static bool step_goes_forward(const TextBuffer &text, uint32_t first, uint32_t end)
+{
+    for (uint32_t index = first + 1; index < end; ++index) {
+        const UndoRecord &before = text.undo_records[index - 1];
+        if (text.undo_records[index].start < before.start + before.inserted_length)
+            return false;
+    }
+    return end - first > 1;
+}
+
 // Undo takes back the records of one step from the last, and puts the caret after the text it put back, or where the
 // step's group began.
 uint32_t undo_text_change(TextBuffer &text)
@@ -413,16 +541,30 @@ uint32_t undo_text_change(TextBuffer &text)
     if (text.undo_position == 0)
         return NO_POSITION;
 
-    const UndoRecord *record;
-    do {
-        text.undo_position -= 1;
-        record = &text.undo_records[text.undo_position];
-        std::u16string_view removed(text.undo_text.data() + record->text_at, record->removed_length);
-        change_text(text, record->start, record->inserted_length, removed);
-    } while (record->continues);
+    uint32_t end = text.undo_position, first = end - 1;
+    while (text.undo_records[first].continues)
+        first -= 1;
 
+    // Going forward, each record's inserted units are still where it put them, since the records after it are past them.
+    if (step_goes_forward(text, first, end)) {
+        std::vector<TextEdit> edits;
+        edits.reserve(end - first);
+        for (uint32_t index = first; index < end; ++index) {
+            const UndoRecord &record = text.undo_records[index];
+            edits.push_back({record.start, record.inserted_length, removed_units(text, record)});
+        }
+        change_texts(text, edits);
+    } else {
+        for (uint32_t index = end; index-- > first;) {
+            const UndoRecord &record = text.undo_records[index];
+            change_text(text, record.start, record.inserted_length, removed_units(text, record));
+        }
+    }
+
+    text.undo_position = first;
     note_whether_modified(text);
-    return record->caret != NO_POSITION ? record->caret : record->start + record->removed_length;
+    const UndoRecord &record = text.undo_records[first];
+    return record.caret != NO_POSITION ? record.caret : record.start + record.removed_length;
 }
 
 // Redo makes the records of one step again, and puts the caret after the last text it inserted.
@@ -431,14 +573,30 @@ uint32_t redo_text_change(TextBuffer &text)
     if (text.undo_position == text.undo_records.size())
         return NO_POSITION;
 
-    const UndoRecord *record;
-    do {
-        record = &text.undo_records[text.undo_position];
-        std::u16string_view inserted(text.undo_text.data() + record->text_at + record->removed_length, record->inserted_length);
-        change_text(text, record->start, record->removed_length, inserted);
-        text.undo_position += 1;
-    } while (text.undo_position < text.undo_records.size() && text.undo_records[text.undo_position].continues);
+    uint32_t first = text.undo_position, end = first + 1;
+    while (end < text.undo_records.size() && text.undo_records[end].continues)
+        end += 1;
 
+    // Going forward, each record's place in the text before the step is back by what the records before it changed.
+    if (step_goes_forward(text, first, end)) {
+        std::vector<TextEdit> edits;
+        edits.reserve(end - first);
+        int64_t shift = 0;
+        for (uint32_t index = first; index < end; ++index) {
+            const UndoRecord &record = text.undo_records[index];
+            edits.push_back({uint32_t(record.start - shift), record.removed_length, inserted_units(text, record)});
+            shift += int64_t(record.inserted_length) - int64_t(record.removed_length);
+        }
+        change_texts(text, edits);
+    } else {
+        for (uint32_t index = first; index < end; ++index) {
+            const UndoRecord &record = text.undo_records[index];
+            change_text(text, record.start, record.removed_length, inserted_units(text, record));
+        }
+    }
+
+    text.undo_position = end;
     note_whether_modified(text);
-    return record->start + record->inserted_length;
+    const UndoRecord &record = text.undo_records[end - 1];
+    return record.start + record.inserted_length;
 }

@@ -1660,18 +1660,20 @@ static void toggle_line_comment(TextView &view)
     ToggleCommentLines(typing_source(view), line_start(view, first), line_end(view, last), comments,
                        view.indentation.tabWidth, 1, edits);
 
-    // The edits are at offsets in the original text, so each one moves by how much the edits before it changed.
+    // The edits are at offsets in the original text, so the selection moves through each one by how much the edits
+    // before it changed.
+    std::vector<TextEdit> changes;
+    changes.reserve(edits.size());
     uint32_t anchor = view.anchor, caret = view.caret;
     int64_t delta = 0;
-    begin_undo_group(view.text, view.caret);
     for (const CommentEdit &edit : edits) {
         uint32_t start = uint32_t(int64_t(edit.start) + delta), end = uint32_t(int64_t(edit.end) + delta);
         anchor = offset_after_comment_edit(anchor, start, end, edit.text);
         caret = offset_after_comment_edit(caret, start, end, edit.text);
-        replace_text(view.text, start, end - start, edit.text);
+        changes.push_back({uint32_t(edit.start), uint32_t(edit.end - edit.start), edit.text});
         delta += int64_t(edit.text.size()) - int64_t(end - start);
     }
-    end_undo_group(view.text);
+    replace_texts(view.text, changes, view.caret);
     react_to_text_change(view);
 
     set_selection(view, anchor, caret);
@@ -2481,8 +2483,8 @@ struct CursorTyping {
 };
 
 // Types, deletes, or pastes at every cursor at once: each cursor's edit planned against the same text, through the
-// typing rules when they apply, then made from the last to the first as one undo step. A paste with a line for each
-// cursor gives each its line.
+// typing rules when they apply, then all made in one pass as one undo step. A paste with a line for each cursor gives
+// each its line.
 static void edit_cursors(TextView &view, TypingKey key, std::u16string_view typed, bool forward_delete, bool paste)
 {
     std::u16string_view units(view.text.units.data(), view.text.units.size());
@@ -2533,16 +2535,12 @@ static void edit_cursors(TextView &view, TypingKey key, std::u16string_view type
         planned.push_back(typing);
     }
 
-    // The edits, from the last to the first so each one's place is still where it was planned.
     Vim::EditBatch batch(std::move(changes));
-    if (!batch.edits.empty()) {
-        begin_undo_group(view.text, view.caret);
-        for (size_t index = batch.edits.size(); index-- > 0;) {
-            const Vim::CursorEdit &edit = batch.edits[index];
-            replace_text(view.text, uint32_t(edit.range.first), uint32_t(edit.range.size()), edit.text);
-        }
-        end_undo_group(view.text);
-    }
+    std::vector<TextEdit> edits;
+    edits.reserve(batch.edits.size());
+    for (const Vim::CursorEdit &edit : batch.edits)
+        edits.push_back({uint32_t(edit.range.first), uint32_t(edit.range.size()), edit.text});
+    replace_texts(view.text, edits, view.caret);
 
     for (size_t index = 0; index < view.cursors.size(); ++index) {
         const CursorTyping &typing = planned[index];

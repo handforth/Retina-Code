@@ -26,6 +26,7 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <cstdio>
 
 struct TestFile {
@@ -300,6 +301,52 @@ static void edit_in_group(EditSession &session)
     collapse_selection(session, random_offset(session));
 }
 
+// Up to 40 edits made at once, in order and apart, like typing at many cursors or replacing every match. The document
+// makes them one at a time from the last, so each one's place is still where it was.
+static void edit_at_once(EditSession &session)
+{
+    // Pairs of sorted offsets are the edits' starts and ends, and an edit of more than 3 units only inserts.
+    uint32_t count = 1 + next_random() % 40;
+    std::vector<uint32_t> offsets;
+    for (uint32_t index = 0; index < count * 2; ++index)
+        offsets.push_back(random_offset(session));
+    std::sort(offsets.begin(), offsets.end());
+
+    std::vector<std::u16string> texts(count);
+    std::vector<TextEdit> edits;
+    for (uint32_t index = 0; index < count; ++index) {
+        uint32_t start = offsets[index * 2], end = offsets[index * 2 + 1];
+        if (end - start > 3)
+            end = start;
+        uint32_t roll = next_random() % 4;
+        if (roll == 1)
+            texts[index] = TYPED_TEXTS[next_random() % RANDOM_TEXT_COUNT];
+        else if (roll == 2)
+            texts[index] = PASTED_TEXTS[next_random() % PASTED_TEXT_COUNT];
+        else if (roll == 3)
+            texts[index] = u"replaced";
+        edits.push_back({start, end - start, texts[index]});
+    }
+
+    QTextCursor group_cursor(&session.document);
+    group_cursor.setPosition(int(session.caret));
+    group_cursor.beginEditBlock();
+    for (uint32_t index = count; index-- > 0;) {
+        QTextCursor change_cursor(&session.document);
+        change_cursor.setPosition(int(edits[index].start));
+        change_cursor.setPosition(int(edits[index].start + edits[index].length), QTextCursor::KeepAnchor);
+        QString inserted = QString::fromUtf16(texts[index].data(), qsizetype(texts[index].size()));
+        if (inserted.isEmpty())
+            change_cursor.removeSelectedText();
+        else
+            change_cursor.insertText(inserted);
+    }
+    group_cursor.endEditBlock();
+    replace_texts(session.text, edits, session.caret);
+
+    collapse_selection(session, random_offset(session));
+}
+
 // Moves the caret, sometimes selecting up to 40 units around it, and rarely anything up to the whole text.
 static void move_caret(EditSession &session)
 {
@@ -395,6 +442,9 @@ static void run_random_edits(const TestFile &file, uint32_t seed, uint32_t step_
         } else if (roll < 61) {
             operation = "group";
             edit_in_group(*session);
+        } else if (roll < 64) {
+            operation = "edits at once";
+            edit_at_once(*session);
         } else if (roll < 76) {
             operation = "move";
             move_caret(*session);
