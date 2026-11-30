@@ -293,7 +293,8 @@ struct EditorWindow : QMainWindow {
 
     // The find bar, made the first time it opens, and the search it runs on the current tab. The match count is kept
     // with the tab and text version it was made for, so moving the caret doesn't count again.
-    QWidget *find_bar = nullptr;
+    QFrame *find_bar = nullptr;
+    QToolButton *replace_toggle = nullptr;
     QLineEdit *find_field = nullptr;
     QLineEdit *replace_field = nullptr;
     QWidget *replace_buttons = nullptr;
@@ -342,6 +343,7 @@ struct EditorWindow : QMainWindow {
     void open_dropped_files();
     void run_vim_action();
     void find_query_changed();
+    void replace_toggled();
 };
 
 //
@@ -504,31 +506,46 @@ static QToolButton *make_find_option(EditorWindow &window, const char *text, con
     return button;
 }
 
-// Row one: the query, the options, the count, previous, next and close. Row two, for Replace: the replacement,
-// Replace and Replace All.
+// The bar sits at the top right of the editor, left of where its scroll bar goes, so it stays put whether the tab has
+// one or not.
+static void place_find_bar(EditorWindow &window)
+{
+    QWidget *page = window.tabs->currentWidget();
+    QRect area = page ? QRect(page->mapTo(window.tabs, QPoint(0, 0)), page->size()) : window.tabs->rect();
+    int scroll_bar_width = window.style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+    window.find_bar->adjustSize();
+    window.find_bar->move(area.right() + 1 - scroll_bar_width - window.find_bar->width(), area.top());
+    window.find_bar->raise();
+}
+
+// A framed box over the editor. Left, an arrow that shows the replace row. Row one: the query, the options, the
+// count, previous, next and close. Row two: the replacement, Replace and Replace All.
 static void make_find_bar(EditorWindow &window)
 {
-    // The tabs and the bar share the middle of the window.
-    QWidget *middle = new QWidget(&window);
-    QVBoxLayout *column = new QVBoxLayout(middle);
-    column->setContentsMargins(0, 0, 0, 0);
-    column->setSpacing(0);
-    QWidget *tabs = window.takeCentralWidget();
-    column->addWidget(tabs);
-    window.find_bar = new QWidget(middle);
-    column->addWidget(window.find_bar);
-    window.setCentralWidget(middle);
-    tabs->show();
+    window.find_bar = new QFrame(window.tabs);
+    window.find_bar->setFrameShape(QFrame::StyledPanel);
+    window.find_bar->setAutoFillBackground(true);
+    window.tabs->installEventFilter(&window);
 
     QGridLayout *grid = new QGridLayout(window.find_bar);
-    grid->setContentsMargins(6, 4, 6, 4);
+    grid->setContentsMargins(4, 4, 4, 4);
     grid->setSpacing(4);
+
+    window.replace_toggle = new QToolButton(window.find_bar);
+    window.replace_toggle->setArrowType(Qt::RightArrow);
+    window.replace_toggle->setToolTip(QStringLiteral("Toggle Replace"));
+    window.replace_toggle->setCheckable(true);
+    window.replace_toggle->setAutoRaise(true);
+    window.replace_toggle->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    QObject::connect(window.replace_toggle, &QToolButton::toggled, &window, &EditorWindow::replace_toggled);
+    grid->addWidget(window.replace_toggle, 0, 0, 2, 1);
 
     window.find_field = new QLineEdit(window.find_bar);
     window.find_field->setPlaceholderText(QStringLiteral("Find"));
+    window.find_field->setMinimumWidth(window.find_field->fontMetrics().averageCharWidth() * 28);
     window.find_field->installEventFilter(&window);
     QObject::connect(window.find_field, &QLineEdit::textChanged, &window, &EditorWindow::find_query_changed);
-    grid->addWidget(window.find_field, 0, 0);
+    grid->addWidget(window.find_field, 0, 1);
 
     window.match_case_button = make_find_option(window, "Aa", "Match Case");
     window.whole_word_button = make_find_option(window, "ab", "Whole Words");
@@ -536,15 +553,15 @@ static void make_find_bar(EditorWindow &window)
     QFont underlined = window.whole_word_button->font();
     underlined.setUnderline(true);
     window.whole_word_button->setFont(underlined);
-    grid->addWidget(window.match_case_button, 0, 1);
-    grid->addWidget(window.whole_word_button, 0, 2);
-    grid->addWidget(window.regular_expression_button, 0, 3);
+    grid->addWidget(window.match_case_button, 0, 2);
+    grid->addWidget(window.whole_word_button, 0, 3);
+    grid->addWidget(window.regular_expression_button, 0, 4);
 
     // The count keeps one width, so the buttons after it don't move as it changes.
     window.find_count_label = new QLabel(window.find_bar);
     window.find_count_label->setMinimumWidth(window.find_count_label->fontMetrics().horizontalAdvance(QStringLiteral("9999 of 9999+")));
     window.find_count_label->setAlignment(Qt::AlignCenter);
-    grid->addWidget(window.find_count_label, 0, 4);
+    grid->addWidget(window.find_count_label, 0, 5);
 
     QToolButton *previous = make_find_button(window, "Previous Match", COMMAND_FIND_PREVIOUS, "Previous Match");
     QToolButton *next = make_find_button(window, "Next Match", COMMAND_FIND_NEXT, "Next Match");
@@ -555,14 +572,15 @@ static void make_find_bar(EditorWindow &window)
     previous->setAutoRaise(true);
     next->setAutoRaise(true);
     close->setAutoRaise(true);
-    grid->addWidget(previous, 0, 5);
-    grid->addWidget(next, 0, 6);
-    grid->addWidget(close, 0, 7);
+    grid->addWidget(previous, 0, 6);
+    grid->addWidget(next, 0, 7);
+    grid->addWidget(close, 0, 8);
 
     window.replace_field = new QLineEdit(window.find_bar);
     window.replace_field->setPlaceholderText(QStringLiteral("Replace"));
     window.replace_field->installEventFilter(&window);
-    grid->addWidget(window.replace_field, 1, 0);
+    window.replace_field->hide();
+    grid->addWidget(window.replace_field, 1, 1);
 
     window.replace_buttons = new QWidget(window.find_bar);
     QHBoxLayout *row = new QHBoxLayout(window.replace_buttons);
@@ -571,7 +589,8 @@ static void make_find_bar(EditorWindow &window)
     row->addWidget(make_find_button(window, "Replace", COMMAND_REPLACE_MATCH, "Replace this match and find the next"));
     row->addWidget(make_find_button(window, "Replace All", COMMAND_REPLACE_ALL, "Replace every match"));
     row->addStretch();
-    grid->addWidget(window.replace_buttons, 1, 1, 1, 7);
+    window.replace_buttons->hide();
+    grid->addWidget(window.replace_buttons, 1, 2, 1, 7);
 }
 
 // Opens the bar, with the replace row or without, on the selection when it's within one line.
@@ -579,9 +598,9 @@ static void show_find_bar(EditorWindow &window, bool with_replace)
 {
     if (!window.find_bar)
         make_find_bar(window);
-    window.replace_field->setVisible(with_replace);
-    window.replace_buttons->setVisible(with_replace);
+    window.replace_toggle->setChecked(with_replace);
     window.find_bar->show();
+    place_find_bar(window);
 
     // An expression search looks for the selected text as it is, so it's escaped.
     TextView *view = active_view(window);
@@ -646,6 +665,7 @@ static void show_active_tab(EditorWindow &window)
     if (window.find_bar) {
         window.counted_view = nullptr;
         show_find_matches(window);
+        place_find_bar(window);
     }
     window.vim_mode_action->setChecked(vim_mode);
     window.setWindowTitle(view ? view->name + QStringLiteral(" — Retina Code") : QStringLiteral("Retina Code"));
@@ -1634,6 +1654,10 @@ void EditorWindow::timerEvent(QTimerEvent *event)
 // when the wheel turns without Control.
 bool EditorWindow::eventFilter(QObject *object, QEvent *event)
 {
+    // The find bar keeps to the top right of the editor as the window resizes.
+    if (event->type() == QEvent::Resize && object == tabs)
+        place_find_bar(*this);
+
     // In the find bar's fields, Return finds the next match, or the one before with Shift, or in the replace field
     // replaces. Escape closes the bar.
     if (event->type() == QEvent::KeyPress && find_bar && (object == find_field || object == replace_field)) {
@@ -1739,6 +1763,16 @@ void EditorWindow::open_dropped_files()
     QStringList paths = dropped_paths;
     dropped_paths.clear();
     open_files(*this, paths);
+}
+
+// The arrow left of the find bar shows or hides the replace row.
+void EditorWindow::replace_toggled()
+{
+    bool is_shown = replace_toggle->isChecked();
+    replace_toggle->setArrowType(is_shown ? Qt::DownArrow : Qt::RightArrow);
+    replace_field->setVisible(is_shown);
+    replace_buttons->setVisible(is_shown);
+    place_find_bar(*this);
 }
 
 // The query or an option changed: the expression compiles again and is counted again, and the current tab selects the
