@@ -249,6 +249,9 @@ public:
     bool occurrence_word;         // as a whole word, when it started from the word at the caret
     uint32_t occurrence_end;      // where it looks from next
 
+    // The window's find bar search, whose matches the view highlights while the bar shows one, or null.
+    const QRegularExpression *find_expression;
+
     // Vim mode: Vim's state, which every key goes through while it's on, with the caret at its cursor.
     bool vim_on;
     bool vim_editing;             // a key is going through Vim, which keeps its state in step with its own edits
@@ -2720,6 +2723,182 @@ static bool compile_search_expression(QRegularExpression &expression, std::u16st
     return expression.isValid();
 }
 
+// The view's text for Qt's searches, in place.
+static QStringView qstring_view_of(const TextView &view)
+{
+    return QStringView(view.text.units.data(), qsizetype(view.text.units.size()));
+}
+
+// Appends what replaces a match of a regular expression to output: $0 to $99 stand for that capture group's text, $$
+// for a dollar sign, and \n, \t and \\ for their characters. Anything else is copied as it is, as is a $ before a
+// group the expression doesn't have. group_count counts group 0.
+static void expand_replacement(std::u16string_view replacement, const QRegularExpressionMatch &match, int group_count, std::u16string &output)
+{
+    for (size_t at = 0; at < replacement.size(); ++at) {
+        char16_t unit = replacement[at];
+        char16_t next = at + 1 < replacement.size() ? replacement[at + 1] : u'\0';
+
+        if (unit == u'$' && next == u'$') {
+            output += u'$';
+            at += 1;
+            continue;
+        }
+
+        // One digit, or two when the two still name a group.
+        if (unit == u'$' && next >= u'0' && next <= u'9' && next - u'0' < group_count) {
+            int group = next - u'0';
+            at += 1;
+            char16_t digit = at + 1 < replacement.size() ? replacement[at + 1] : u'\0';
+            if (digit >= u'0' && digit <= u'9' && group * 10 + (digit - u'0') < group_count) {
+                group = group * 10 + (digit - u'0');
+                at += 1;
+            }
+            QStringView captured = match.capturedView(group);
+            output.append(reinterpret_cast<const char16_t *>(captured.utf16()), size_t(captured.size()));
+            continue;
+        }
+
+        char16_t escaped = next == u'n' ? u'\n' : next == u't' ? u'\t' : next == u'\\' ? u'\\' : u'\0';
+        if (unit == u'\\' && escaped) {
+            output += escaped;
+            at += 1;
+            continue;
+        }
+
+        output += unit;
+    }
+}
+
+// Finds the first match that starts in [start, end), or with is_last the last one. An empty match at an empty
+// selection doesn't count, so Find Next moves past one at the caret.
+static bool find_match_between(TextView &view, const QRegularExpression &expression, qsizetype start, qsizetype end, bool is_last,
+                               qsizetype &found_start, qsizetype &found_end)
+{
+    qsizetype caret = view.caret == view.anchor ? qsizetype(view.caret) : -1;
+    bool is_found = false;
+    QRegularExpressionMatchIterator matches = expression.globalMatchView(qstring_view_of(view), start);
+    while (matches.hasNext()) {
+        QRegularExpressionMatch match = matches.next();
+        if (match.capturedStart() >= end)
+            break;
+        if (match.capturedStart() == caret && match.capturedEnd() == caret)
+            continue;
+
+        found_start = match.capturedStart();
+        found_end = match.capturedEnd();
+        is_found = true;
+        if (!is_last)
+            break;
+    }
+    return is_found;
+}
+
+// Selects the first match that starts at or after from, or going backward the last one that starts before it, going
+// around the end of the text. Backward looks in the 64 K units before from first, so it doesn't walk the whole text
+// for a match close by. Says whether a match is selected.
+static bool select_match(TextView &view, const QRegularExpression &expression, uint32_t from, bool backwards)
+{
+    qsizetype size = qsizetype(text_length(view)), start = 0, end = 0;
+    bool is_found;
+    if (!backwards) {
+        is_found = find_match_between(view, expression, from, size + 1, false, start, end) ||
+                   find_match_between(view, expression, 0, from, false, start, end);
+    } else {
+        qsizetype nearby = from > 65536 ? from - 65536 : 0;
+        is_found = find_match_between(view, expression, nearby, from, true, start, end) ||
+                   (nearby > 0 && find_match_between(view, expression, 0, nearby, true, start, end)) ||
+                   find_match_between(view, expression, from, size + 1, true, start, end);
+    }
+
+    if (is_found)
+        set_selection(view, uint32_t(start), uint32_t(end));
+    return is_found;
+}
+
+// Counts the matches of expression, stopping at limit, and says which one the selection is, from 1, or 0 when it
+// isn't one.
+static uint32_t count_matches(TextView &view, const QRegularExpression &expression, uint32_t limit, uint32_t &selected_number)
+{
+    qsizetype selected_start = selection_start(view), selected_end = selection_end(view);
+    uint32_t count = 0;
+    selected_number = 0;
+    QRegularExpressionMatchIterator matches = expression.globalMatchView(qstring_view_of(view));
+    while (count < limit && matches.hasNext()) {
+        QRegularExpressionMatch match = matches.next();
+        count += 1;
+        if (match.capturedStart() == selected_start && match.capturedEnd() == selected_end && selected_end > selected_start)
+            selected_number = count;
+    }
+    return count;
+}
+
+// Replaces the selection when it is a match, leaving the caret after the replacement. A plain search replaces with
+// the text as typed; an expression search expands it.
+static void replace_selected_match(TextView &view, const QRegularExpression &expression, std::u16string_view replacement, bool is_regular_expression)
+{
+    uint32_t start = selection_start(view), end = selection_end(view);
+    QRegularExpressionMatch match = expression.matchView(qstring_view_of(view), start, QRegularExpression::NormalMatch,
+                                                         QRegularExpression::AnchorAtOffsetMatchOption);
+    if (!match.hasMatch() || uint32_t(match.capturedEnd()) != end)
+        return;
+
+    std::u16string expanded;
+    std::u16string_view inserted = replacement;
+    if (is_regular_expression) {
+        expand_replacement(replacement, match, expression.captureCount() + 1, expanded);
+        inserted = expanded;
+    }
+
+    begin_undo_group(view.text, view.caret);
+    replace_text(view.text, start, end - start, inserted);
+    end_undo_group(view.text);
+    react_to_text_change(view);
+    set_caret(view, start + uint32_t(inserted.size()), false);
+    caret_moved(view);
+}
+
+// Replaces every match as one undo step. The caret stays with the text around it.
+static void replace_all_matches(TextView &view, const QRegularExpression &expression, std::u16string_view replacement, bool is_regular_expression)
+{
+    // Expanded replacements go one after another into one buffer, which moves as it grows, so each edit's view of
+    // its replacement is made once the buffer is done.
+    std::vector<TextEdit> edits;
+    std::vector<uint32_t> expanded_ends;
+    std::u16string expanded;
+    int group_count = expression.captureCount() + 1;
+    QRegularExpressionMatchIterator matches = expression.globalMatchView(qstring_view_of(view));
+    while (matches.hasNext()) {
+        QRegularExpressionMatch match = matches.next();
+        if (is_regular_expression) {
+            expand_replacement(replacement, match, group_count, expanded);
+            expanded_ends.push_back(uint32_t(expanded.size()));
+        }
+        edits.push_back({uint32_t(match.capturedStart()), uint32_t(match.capturedLength()), replacement});
+    }
+    for (size_t index = 0; index < expanded_ends.size(); ++index) {
+        uint32_t expanded_start = index ? expanded_ends[index - 1] : 0;
+        edits[index].inserted = std::u16string_view(expanded.data() + expanded_start, expanded_ends[index] - expanded_start);
+    }
+    if (edits.empty())
+        return;
+
+    // The caret moves by what the edits before it changed, or to the start of an edit it was inside.
+    int64_t caret = view.caret;
+    for (const TextEdit &edit : edits) {
+        if (edit.start + edit.length > view.caret) {
+            if (edit.start < view.caret)
+                caret -= int64_t(view.caret) - int64_t(edit.start);
+            break;
+        }
+        caret += int64_t(edit.inserted.size()) - int64_t(edit.length);
+    }
+
+    replace_texts(view.text, edits, view.caret);
+    react_to_text_change(view);
+    set_caret(view, uint32_t(caret), false);
+    caret_moved(view);
+}
+
 //
 // Vim mode. Vim.cpp does the work: the editor gives it the text through a Vim::Host, feeds it every key, and shows
 // its cursor as the caret. Its edits go into TextBuffer's undo history, and a Vim change that spans keys, like
@@ -2871,10 +3050,8 @@ static std::optional<Vim::Match> vim_find(void *context, Vim::Text pattern, Vim:
     if (!vim_expression.isValid())
         return std::nullopt;
 
-    const std::vector<char16_t> &units = vim_view(context).text.units;
-    QStringView text(units.data(), qsizetype(units.size()));
     QRegularExpressionMatch found;
-    QRegularExpressionMatchIterator matches = vim_expression.globalMatchView(text, qsizetype(range.first));
+    QRegularExpressionMatchIterator matches = vim_expression.globalMatchView(qstring_view_of(vim_view(context)), qsizetype(range.first));
     while (matches.hasNext()) {
         QRegularExpressionMatch match = matches.next();
         if (Vim::Offset(match.capturedStart()) >= range.last)
@@ -2947,20 +3124,34 @@ static Vim::Host vim_host(TextView &view)
     return host;
 }
 
-// What Vim highlights from the viewport's first line to its last: the visual selection, and matches while searching.
-static std::vector<Vim::Range> vim_highlights(TextView &view)
+// What the view highlights from its first visible line to its last: Vim's visual selection, drawn as a selection, and
+// the matches of Vim's search or the find bar.
+static void find_visible_highlights(TextView &view, std::vector<Vim::Range> &selected, std::vector<Vim::Range> &matches)
 {
-    if (!view.vim_on)
-        return {};
+    if (!view.vim_on && !view.find_expression)
+        return;
 
     Vim::Range rows = vim_viewport(&view);
     uint32_t last_row = uint32_t(rows.last < line_count(view) ? rows.last : line_count(view) - 1);
-    Vim::Range visible = {line_start(view, uint32_t(rows.first)), line_end(view, last_row)};
-    Vim::Host host = vim_host(view);
-    std::vector<Vim::Range> ranges = Vim::Selected(view.vim, host, visible).ranges;
-    std::vector<Vim::Range> matches = Vim::SearchHighlights(view.vim, host, visible);
-    ranges.insert(ranges.end(), matches.begin(), matches.end());
-    return ranges;
+    uint32_t first = line_start(view, uint32_t(rows.first)), last = line_end(view, last_row);
+
+    if (view.vim_on) {
+        Vim::Host host = vim_host(view);
+        selected = Vim::Selected(view.vim, host, {first, last}).ranges;
+        matches = Vim::SearchHighlights(view.vim, host, {first, last});
+    }
+
+    // The find bar searches the visible lines alone, since Qt checks all of the text it's given. A match can't reach
+    // past them, but each line's start and end are still a line's for ^, $ and whole words.
+    if (view.find_expression) {
+        QStringView lines(view.text.units.data() + first, qsizetype(last - first));
+        QRegularExpressionMatchIterator found = view.find_expression->globalMatchView(lines);
+        while (found.hasNext()) {
+            QRegularExpressionMatch match = found.next();
+            if (match.capturedLength())
+                matches.push_back({first + Vim::Offset(match.capturedStart()), first + Vim::Offset(match.capturedEnd())});
+        }
+    }
 }
 
 // The caret goes where Vim's cursor is. It's drawn as a block outside insert mode.
@@ -3552,7 +3743,7 @@ static size_t first_cursor_from(const TextView &view, uint32_t at)
 }
 
 static QList<QTextLayout::FormatRange> line_selections(TextView &view, uint32_t line, bool caret_as_block,
-                                                       const std::vector<Vim::Range> &vim_ranges)
+                                                       const std::vector<Vim::Range> &vim_selected, const std::vector<Vim::Range> &matches)
 {
     QList<QTextLayout::FormatRange> selections;
     uint32_t start = line_start(view, line);
@@ -3566,6 +3757,15 @@ static QList<QTextLayout::FormatRange> line_selections(TextView &view, uint32_t 
         current.format.setBackground(qt_color(view.theme->line));
         current.format.setProperty(QTextFormat::FullWidthSelection, true);
         selections.append(current);
+    }
+
+    // Search matches: the selection's color, halfway to the background, under the selection itself.
+    QTextCharFormat matched;
+    matched.setBackground(qt_color(BlendColor(view.theme->paper, view.theme->selection, 50)));
+    for (Vim::Range range : matches) {
+        int first = int(range.first) - int(start), last = int(range.last) - int(start);
+        if (first < length && last > 0)
+            selections.append({first, last - first, matched});
     }
 
     // The selection, and the other cursors' selections when there are more cursors.
@@ -3588,7 +3788,7 @@ static QList<QTextLayout::FormatRange> line_selections(TextView &view, uint32_t 
         if (!cursor.primary && first < last && last > 0)
             selections.append({first, last - first, selected});
     }
-    for (Vim::Range range : vim_ranges) {
+    for (Vim::Range range : vim_selected) {
         int first = int(range.first) - int(start), last = int(range.last) - int(start);
         if (first < length && last > 0 && first < last)
             selections.append({first, last - first, selected});
@@ -3686,7 +3886,8 @@ static void paint_text(TextView &view, QPaintEvent *event)
 
     int caret_position = painted_caret_position(view);
     bool block_caret = view.overwrite || (view.vim_on && !Vim::IsInsert(view.vim.mode));
-    std::vector<Vim::Range> vim_ranges = vim_highlights(view);
+    std::vector<Vim::Range> vim_selected, matches;
+    find_visible_highlights(view, vim_selected, matches);
     for (uint32_t line = view.top_line; line < line_count(view); ++line) {
         // A line not laid out yet is laid out once, both to measure it and to draw it.
         QTextLayout layout(QString(), view.code_font, view.viewport());
@@ -3704,7 +3905,7 @@ static void paint_text(TextView &view, QPaintEvent *event)
             int start = int(line_start(view, line)), end = int(line_end(view, line));
             bool draw_caret = caret_position >= start && caret_position <= end;
             bool caret_as_block = draw_caret && block_caret && caret_position != end;
-            layout.draw(&painter, offset, line_selections(view, line, caret_as_block, vim_ranges), dirty);
+            layout.draw(&painter, offset, line_selections(view, line, caret_as_block, vim_selected, matches), dirty);
 
             if ((draw_caret && !caret_as_block) || (caret_position < -1 && composing_on(view, line))) {
                 int at = caret_position < -1 ? layout.preeditAreaPosition() - (caret_position + 2) : caret_position - start;
@@ -4231,6 +4432,7 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
     theme = &view_theme;
     appearance = view_appearance;
 
+    find_expression = nullptr;
     vim_on = vim_editing = false;
     vim_step = vim_step_caret = 0;
     vim_action_waiting = vim_action_force = false;

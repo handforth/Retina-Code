@@ -12,6 +12,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -36,6 +37,7 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
+#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -267,7 +269,8 @@ enum Command {
     COMMAND_NONE,
     COMMAND_NEW_TAB, COMMAND_NEW_WINDOW, COMMAND_OPEN, COMMAND_SAVE, COMMAND_SAVE_AS, COMMAND_CLOSE_TAB, COMMAND_RUN, COMMAND_EXIT,
     COMMAND_UNDO, COMMAND_REDO, COMMAND_CUT, COMMAND_COPY, COMMAND_PASTE, COMMAND_SELECT_ALL, COMMAND_TOGGLE_COMMENT,
-    COMMAND_SHOW_COMPLETIONS,
+    COMMAND_SHOW_COMPLETIONS, COMMAND_FIND, COMMAND_FIND_NEXT, COMMAND_FIND_PREVIOUS, COMMAND_REPLACE, COMMAND_REPLACE_MATCH,
+    COMMAND_REPLACE_ALL, COMMAND_CLOSE_FIND,
     COMMAND_CURSOR_ABOVE, COMMAND_CURSOR_BELOW, COMMAND_CURSORS_TO_LINE_ENDS, COMMAND_NEXT_OCCURRENCE, COMMAND_ALL_OCCURRENCES,
     COMMAND_UNDO_CURSORS,
     COMMAND_ZOOM_IN, COMMAND_ZOOM_OUT, COMMAND_RESET_ZOOM, COMMAND_THEME, COMMAND_TEXT_APPEARANCE, COMMAND_OUTPUT,
@@ -287,6 +290,21 @@ struct EditorWindow : QMainWindow {
     QLabel *memory_label = nullptr;          // on Windows only
     int memory_timer = 0;
     QAction *vim_mode_action = nullptr;
+
+    // The find bar, made the first time it opens, and the search it runs on the current tab. The match count is kept
+    // with the tab and text version it was made for, so moving the caret doesn't count again.
+    QWidget *find_bar = nullptr;
+    QLineEdit *find_field = nullptr;
+    QLineEdit *replace_field = nullptr;
+    QWidget *replace_buttons = nullptr;
+    QToolButton *match_case_button = nullptr;
+    QToolButton *whole_word_button = nullptr;
+    QToolButton *regular_expression_button = nullptr;
+    QLabel *find_count_label = nullptr;
+    QRegularExpression find_expression;
+    TextView *counted_view = nullptr;
+    uint32_t counted_version = 0;
+    uint32_t counted_matches = 0;
 
     TextAppearance appearance;
     int font_size = 15;
@@ -323,6 +341,7 @@ struct EditorWindow : QMainWindow {
     void save_appearance();
     void open_dropped_files();
     void run_vim_action();
+    void find_query_changed();
 };
 
 //
@@ -402,14 +421,231 @@ static void update_language_picker(EditorWindow &window)
     window.language_picker->setCurrentIndex(view ? window.language_picker->findData(int(view->mode)) : -1);
 }
 
+//
+// The find bar, under the tabs. It searches the current tab, which highlights the matches it shows.
+//
+
+// Counting stops past this many matches, and the bar shows "9999+".
+static const uint32_t MAX_COUNTED_MATCHES = 9999;
+
+// Whether the bar has a search to run: it shows, and its query isn't empty and compiles.
+static bool has_find_search(const EditorWindow &window)
+{
+    return window.find_bar && window.find_bar->isVisible() && !window.find_field->text().isEmpty() && window.find_expression.isValid();
+}
+
+// "3 of 120" when the selection is a match, or else how many there are.
+static void update_find_count(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    QLabel *label = window.find_count_label;
+    label->setToolTip(QString());
+    if (!view || window.find_field->text().isEmpty()) {
+        label->clear();
+        return;
+    }
+    if (!window.find_expression.isValid()) {
+        label->setText(QStringLiteral("Invalid expression"));
+        label->setToolTip(window.find_expression.errorString());
+        return;
+    }
+
+    // With nothing selected the count can't change until the text does, so moving the caret doesn't count again.
+    uint32_t selected_number = 0;
+    bool is_counted = window.counted_view == view && window.counted_version == view->text_version;
+    if (view->caret != view->anchor || !is_counted) {
+        window.counted_matches = count_matches(*view, window.find_expression, MAX_COUNTED_MATCHES + 1, selected_number);
+        window.counted_view = view;
+        window.counted_version = view->text_version;
+    }
+
+    QString count = window.counted_matches > MAX_COUNTED_MATCHES ? QStringLiteral("%1+").arg(MAX_COUNTED_MATCHES) : QString::number(window.counted_matches);
+    if (!window.counted_matches)
+        label->setText(QStringLiteral("No results"));
+    else if (selected_number)
+        label->setText(QStringLiteral("%1 of %2").arg(selected_number).arg(count));
+    else
+        label->setText(window.counted_matches == 1 ? QStringLiteral("1 result") : QStringLiteral("%1 results").arg(count));
+}
+
+// The current tab highlights the bar's matches while it has a search, and the count follows.
+static void show_find_matches(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    if (!view)
+        return;
+
+    view->find_expression = has_find_search(window) ? &window.find_expression : nullptr;
+    view->viewport()->update();
+    update_find_count(window);
+}
+
+// A button on the bar that runs a command through command_chosen, as a menu item does.
+static QToolButton *make_find_button(EditorWindow &window, const char *text, Command command, const char *tip)
+{
+    QToolButton *button = new QToolButton(window.find_bar);
+    QAction *action = new QAction(QString::fromUtf8(text), button);
+    action->setData(int(command));
+    action->setToolTip(QString::fromUtf8(tip));
+    button->setDefaultAction(action);
+    QObject::connect(button, &QToolButton::triggered, &window, &EditorWindow::command_chosen);
+    return button;
+}
+
+// An option of the bar: a button that stays down, and searches again when it changes.
+static QToolButton *make_find_option(EditorWindow &window, const char *text, const char *tip)
+{
+    QToolButton *button = new QToolButton(window.find_bar);
+    button->setText(QString::fromUtf8(text));
+    button->setToolTip(QString::fromUtf8(tip));
+    button->setCheckable(true);
+    button->setAutoRaise(true);
+    QObject::connect(button, &QToolButton::toggled, &window, &EditorWindow::find_query_changed);
+    return button;
+}
+
+// Row one: the query, the options, the count, previous, next and close. Row two, for Replace: the replacement,
+// Replace and Replace All.
+static void make_find_bar(EditorWindow &window)
+{
+    // The tabs and the bar share the middle of the window.
+    QWidget *middle = new QWidget(&window);
+    QVBoxLayout *column = new QVBoxLayout(middle);
+    column->setContentsMargins(0, 0, 0, 0);
+    column->setSpacing(0);
+    QWidget *tabs = window.takeCentralWidget();
+    column->addWidget(tabs);
+    window.find_bar = new QWidget(middle);
+    column->addWidget(window.find_bar);
+    window.setCentralWidget(middle);
+    tabs->show();
+
+    QGridLayout *grid = new QGridLayout(window.find_bar);
+    grid->setContentsMargins(6, 4, 6, 4);
+    grid->setSpacing(4);
+
+    window.find_field = new QLineEdit(window.find_bar);
+    window.find_field->setPlaceholderText(QStringLiteral("Find"));
+    window.find_field->installEventFilter(&window);
+    QObject::connect(window.find_field, &QLineEdit::textChanged, &window, &EditorWindow::find_query_changed);
+    grid->addWidget(window.find_field, 0, 0);
+
+    window.match_case_button = make_find_option(window, "Aa", "Match Case");
+    window.whole_word_button = make_find_option(window, "ab", "Whole Words");
+    window.regular_expression_button = make_find_option(window, ".*", "Regular Expression");
+    QFont underlined = window.whole_word_button->font();
+    underlined.setUnderline(true);
+    window.whole_word_button->setFont(underlined);
+    grid->addWidget(window.match_case_button, 0, 1);
+    grid->addWidget(window.whole_word_button, 0, 2);
+    grid->addWidget(window.regular_expression_button, 0, 3);
+
+    // The count keeps one width, so the buttons after it don't move as it changes.
+    window.find_count_label = new QLabel(window.find_bar);
+    window.find_count_label->setMinimumWidth(window.find_count_label->fontMetrics().horizontalAdvance(QStringLiteral("9999 of 9999+")));
+    window.find_count_label->setAlignment(Qt::AlignCenter);
+    grid->addWidget(window.find_count_label, 0, 4);
+
+    QToolButton *previous = make_find_button(window, "Previous Match", COMMAND_FIND_PREVIOUS, "Previous Match");
+    QToolButton *next = make_find_button(window, "Next Match", COMMAND_FIND_NEXT, "Next Match");
+    QToolButton *close = make_find_button(window, "Close", COMMAND_CLOSE_FIND, "Close");
+    previous->setArrowType(Qt::UpArrow);
+    next->setArrowType(Qt::DownArrow);
+    close->defaultAction()->setIcon(window.style()->standardIcon(QStyle::SP_TitleBarCloseButton));
+    previous->setAutoRaise(true);
+    next->setAutoRaise(true);
+    close->setAutoRaise(true);
+    grid->addWidget(previous, 0, 5);
+    grid->addWidget(next, 0, 6);
+    grid->addWidget(close, 0, 7);
+
+    window.replace_field = new QLineEdit(window.find_bar);
+    window.replace_field->setPlaceholderText(QStringLiteral("Replace"));
+    window.replace_field->installEventFilter(&window);
+    grid->addWidget(window.replace_field, 1, 0);
+
+    window.replace_buttons = new QWidget(window.find_bar);
+    QHBoxLayout *row = new QHBoxLayout(window.replace_buttons);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(4);
+    row->addWidget(make_find_button(window, "Replace", COMMAND_REPLACE_MATCH, "Replace this match and find the next"));
+    row->addWidget(make_find_button(window, "Replace All", COMMAND_REPLACE_ALL, "Replace every match"));
+    row->addStretch();
+    grid->addWidget(window.replace_buttons, 1, 1, 1, 7);
+}
+
+// Opens the bar, with the replace row or without, on the selection when it's within one line.
+static void show_find_bar(EditorWindow &window, bool with_replace)
+{
+    if (!window.find_bar)
+        make_find_bar(window);
+    window.replace_field->setVisible(with_replace);
+    window.replace_buttons->setVisible(with_replace);
+    window.find_bar->show();
+
+    // An expression search looks for the selected text as it is, so it's escaped.
+    TextView *view = active_view(window);
+    if (view && view->caret != view->anchor) {
+        uint32_t start = selection_start(*view);
+        std::u16string_view selected(view->text.units.data() + start, selection_end(*view) - start);
+        QString query = qstring_of(selected);
+        if (window.regular_expression_button->isChecked())
+            query = QRegularExpression::escape(query);
+        if (selected.find(u'\n') == std::u16string_view::npos)
+            window.find_field->setText(query);
+    }
+
+    show_find_matches(window);
+    window.find_field->selectAll();
+    window.find_field->setFocus();
+}
+
+static void hide_find_bar(EditorWindow &window)
+{
+    window.find_bar->hide();
+    show_find_matches(window);
+    if (active_view(window))
+        active_view(window)->setFocus();
+}
+
+// Find Next and Find Previous. Before there is a query they open the bar.
+static void find_match(EditorWindow &window, bool backwards)
+{
+    TextView *view = active_view(window);
+    if (!view)
+        return;
+    if (!window.find_bar || window.find_field->text().isEmpty()) {
+        show_find_bar(window, false);
+        return;
+    }
+
+    if (window.find_expression.isValid())
+        select_match(*view, window.find_expression, backwards ? selection_start(*view) : selection_end(*view), backwards);
+}
+
+// Replace: the selection when it's a match, then the next match.
+static void replace_match(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    if (!view || !has_find_search(window))
+        return;
+
+    replace_selected_match(*view, window.find_expression, view_of(window.replace_field->text()), window.regular_expression_button->isChecked());
+    select_match(*view, window.find_expression, selection_end(*view), false);
+}
+
 // The window shows the current tab in its title, the language picker, and the status bar. The tab takes up the
-// theme and appearance, which may have changed while it was hidden.
+// theme and appearance, which may have changed while it was hidden, and the find bar's search.
 static void show_active_tab(EditorWindow &window)
 {
     TextView *view = active_view(window);
     if (view) {
         apply_appearance(*view, *current_theme, window.appearance);
         set_vim_mode(*view, vim_mode);
+    }
+    if (window.find_bar) {
+        window.counted_view = nullptr;
+        show_find_matches(window);
     }
     window.vim_mode_action->setChecked(vim_mode);
     window.setWindowTitle(view ? view->name + QStringLiteral(" — Retina Code") : QStringLiteral("Retina Code"));
@@ -424,6 +660,8 @@ static void view_changed(void *context, TextView &view, uint32_t changes)
     EditorWindow &window = *static_cast<EditorWindow *>(context);
     if (changes & VIEW_CARET_MOVED)
         update_position(window);
+    if ((changes & VIEW_CARET_MOVED) && &view == active_view(window) && window.find_bar && window.find_bar->isVisible())
+        update_find_count(window);
     if (changes & VIEW_MODIFIED_CHANGED)
         window.tabs->setTabText(window.tabs->indexOf(&view), tab_label(view));
     if ((changes & VIEW_LANGUAGE_CHANGED) && &view == active_view(window))
@@ -1124,6 +1362,11 @@ static EditorWindow *create_window(const EditorWindow *opener)
     add_command(edit_menu, "&Paste", COMMAND_PASTE, none, QKeySequence::Paste);
     add_command(edit_menu, "Select &All", COMMAND_SELECT_ALL, none, QKeySequence::SelectAll);
     edit_menu->addSeparator();
+    add_command(edit_menu, "&Find…", COMMAND_FIND, none, QKeySequence::Find);
+    add_command(edit_menu, "Find &Next", COMMAND_FIND_NEXT, none, QKeySequence::FindNext);
+    add_command(edit_menu, "Find Pre&vious", COMMAND_FIND_PREVIOUS, none, QKeySequence::FindPrevious);
+    add_command(edit_menu, "R&eplace…", COMMAND_REPLACE, none, QKeySequence::Replace);
+    edit_menu->addSeparator();
 #ifdef Q_OS_MAC
     // Control+/ too, and Control+Space for completions since Command+Space is Spotlight. Qt::META is the Control key.
     add_command(edit_menu, "Toggle Line &Comment", COMMAND_TOGGLE_COMMENT, QKeySequence(Qt::CTRL | Qt::Key_Slash), QKeySequence::UnknownKey)
@@ -1257,6 +1500,18 @@ void EditorWindow::command_chosen(QAction *action)
             }
             break;
 
+        case COMMAND_FIND: show_find_bar(*this, false); break;
+        case COMMAND_REPLACE: show_find_bar(*this, true); break;
+        case COMMAND_FIND_NEXT: find_match(*this, false); break;
+        case COMMAND_FIND_PREVIOUS: find_match(*this, true); break;
+        case COMMAND_REPLACE_MATCH: replace_match(*this); break;
+        case COMMAND_CLOSE_FIND: hide_find_bar(*this); break;
+
+        case COMMAND_REPLACE_ALL:
+            if (view && has_find_search(*this))
+                replace_all_matches(*view, find_expression, view_of(replace_field->text()), regular_expression_button->isChecked());
+            break;
+
         case COMMAND_UNDO_CURSORS:
             if (view)
                 undo_cursor_change(*view);
@@ -1379,6 +1634,23 @@ void EditorWindow::timerEvent(QTimerEvent *event)
 // when the wheel turns without Control.
 bool EditorWindow::eventFilter(QObject *object, QEvent *event)
 {
+    // In the find bar's fields, Return finds the next match, or the one before with Shift, or in the replace field
+    // replaces. Escape closes the bar.
+    if (event->type() == QEvent::KeyPress && find_bar && (object == find_field || object == replace_field)) {
+        QKeyEvent *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Escape) {
+            hide_find_bar(*this);
+            return true;
+        }
+        if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) {
+            if (object == replace_field)
+                replace_match(*this);
+            else
+                find_match(*this, key->modifiers() & Qt::ShiftModifier);
+            return true;
+        }
+    }
+
     if (event->type() != QEvent::Wheel)
         return QMainWindow::eventFilter(object, event);
 
@@ -1467,6 +1739,20 @@ void EditorWindow::open_dropped_files()
     QStringList paths = dropped_paths;
     dropped_paths.clear();
     open_files(*this, paths);
+}
+
+// The query or an option changed: the expression compiles again and is counted again, and the current tab selects the
+// first match from where its selection starts, so a longer query keeps the match in place.
+void EditorWindow::find_query_changed()
+{
+    compile_search_expression(find_expression, view_of(find_field->text()), regular_expression_button->isChecked(),
+                              match_case_button->isChecked(), whole_word_button->isChecked());
+    counted_view = nullptr;
+
+    TextView *view = active_view(*this);
+    if (view && has_find_search(*this))
+        select_match(*view, find_expression, selection_start(*view), false);
+    show_find_matches(*this);
 }
 
 // Vim's :w, :wq, :q, :sav, :bn and :bp. They wait for the key that typed them to finish, since closing a tab deletes
