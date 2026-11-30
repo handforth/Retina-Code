@@ -2694,6 +2694,33 @@ static void handle_key(TextView &view, QKeyEvent *event)
 }
 
 //
+// Searching. Every search runs one regular expression: a plain query is escaped into one, so plain and expression
+// searches match the same way. Walk matches with globalMatchView: Qt checks the whole text is valid UTF-16 on every
+// fresh match, and only once for an iterator.
+//
+
+// Makes expression look for query. ^ and $ match at the start and end of every line, and case folding knows all of
+// Unicode. A whole word has no word unit just before or after it, by is_word_unit's rule, written as a character
+// class. Says whether the expression is valid; when it isn't, expression.errorString() says why.
+static bool compile_search_expression(QRegularExpression &expression, std::u16string_view query, bool is_regular_expression,
+                                      bool is_case_sensitive, bool is_whole_word)
+{
+    QString pattern = qstring_of(query);
+    if (!is_regular_expression)
+        pattern = QRegularExpression::escape(pattern);
+    if (is_whole_word)
+        pattern = QStringLiteral("(?<![0-9A-Za-z_\\x{80}-\\x{10FFFF}])(?:%1)(?![0-9A-Za-z_\\x{80}-\\x{10FFFF}])").arg(pattern);
+
+    QRegularExpression::PatternOptions options = QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption;
+    if (!is_case_sensitive)
+        options |= QRegularExpression::CaseInsensitiveOption;
+
+    expression.setPattern(pattern);
+    expression.setPatternOptions(options);
+    return expression.isValid();
+}
+
+//
 // Vim mode. Vim.cpp does the work: the editor gives it the text through a Vim::Host, feeds it every key, and shows
 // its cursor as the caret. Its edits go into TextBuffer's undo history, and a Vim change that spans keys, like
 // everything typed in one insert, becomes one undo step once it's done.
@@ -2832,26 +2859,22 @@ static void vim_write_clipboard(void *, Vim::Text text)
     QApplication::clipboard()->setText(qstring_of(text));
 }
 
-// Vim's search turns its patterns into Perl's, which Qt's expressions read with ^ and $ at every line. A match counts
-// when it starts in the range; going backwards, the last one does. The expression is kept, since highlighting
-// matches searches for the same one many times.
+// Vim turns its patterns into Perl's. A match counts when it starts in the range; going backwards, the last one does.
+// Vim searches for one pattern many times, as when it highlights every match, so its compiled pattern is kept.
 static std::optional<Vim::Match> vim_find(void *context, Vim::Text pattern, Vim::Range range, bool backwards, bool ignore_case,
                                           bool captures)
 {
-    static QRegularExpression expression;
-    QRegularExpression::PatternOptions options = QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption;
-    if (ignore_case)
-        options |= QRegularExpression::CaseInsensitiveOption;
-    QString wanted = qstring_of(pattern);
-    if (expression.pattern() != wanted || expression.patternOptions() != options) {
-        expression.setPattern(wanted);
-        expression.setPatternOptions(options);
-    }
+    static QRegularExpression vim_expression;
+    bool was_ignoring_case = vim_expression.patternOptions() & QRegularExpression::CaseInsensitiveOption;
+    if (vim_expression.pattern() != QStringView(pattern.data(), qsizetype(pattern.size())) || was_ignoring_case != ignore_case)
+        compile_search_expression(vim_expression, pattern, true, !ignore_case, false);
+    if (!vim_expression.isValid())
+        return std::nullopt;
 
     const std::vector<char16_t> &units = vim_view(context).text.units;
-    QStringView subject(units.data(), qsizetype(units.size()));
+    QStringView text(units.data(), qsizetype(units.size()));
     QRegularExpressionMatch found;
-    QRegularExpressionMatchIterator matches = expression.globalMatchView(subject, qsizetype(range.first));
+    QRegularExpressionMatchIterator matches = vim_expression.globalMatchView(text, qsizetype(range.first));
     while (matches.hasNext()) {
         QRegularExpressionMatch match = matches.next();
         if (Vim::Offset(match.capturedStart()) >= range.last)
