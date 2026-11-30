@@ -427,8 +427,8 @@ static void update_language_picker(EditorWindow &window)
 // The find bar, under the tabs. It searches the current tab, which highlights the matches it shows.
 //
 
-// Counting stops past this many matches, and the bar shows "9999+".
-static const uint32_t MAX_COUNTED_MATCHES = 9999;
+// Counting stops past this many matches, and the bar shows "999+", which keeps the count short and cheap.
+static const uint32_t MAX_COUNTED_MATCHES = 999;
 
 // Whether the bar has a search to run: it shows, and its query isn't empty and compiles.
 static bool has_find_search(const EditorWindow &window)
@@ -443,7 +443,7 @@ static void update_find_count(EditorWindow &window)
     QLabel *label = window.find_count_label;
     label->setToolTip(QString());
     if (!view || window.find_field->text().isEmpty()) {
-        label->clear();
+        label->setText(QStringLiteral("No results"));
         return;
     }
     if (!window.find_expression.isValid()) {
@@ -529,7 +529,8 @@ static void make_find_bar(EditorWindow &window)
 
     QGridLayout *grid = new QGridLayout(window.find_bar);
     grid->setContentsMargins(4, 4, 4, 4);
-    grid->setSpacing(4);
+    grid->setHorizontalSpacing(2);
+    grid->setVerticalSpacing(4);
 
     window.replace_toggle = new QToolButton(window.find_bar);
     window.replace_toggle->setArrowType(Qt::RightArrow);
@@ -559,7 +560,7 @@ static void make_find_bar(EditorWindow &window)
 
     // The count keeps one width, so the buttons after it don't move as it changes.
     window.find_count_label = new QLabel(window.find_bar);
-    window.find_count_label->setMinimumWidth(window.find_count_label->fontMetrics().horizontalAdvance(QStringLiteral("9999 of 9999+")));
+    window.find_count_label->setMinimumWidth(window.find_count_label->fontMetrics().horizontalAdvance(QStringLiteral("999 of 999+")));
     window.find_count_label->setAlignment(Qt::AlignCenter);
     grid->addWidget(window.find_count_label, 0, 5);
 
@@ -586,9 +587,13 @@ static void make_find_bar(EditorWindow &window)
     QHBoxLayout *row = new QHBoxLayout(window.replace_buttons);
     row->setContentsMargins(0, 0, 0, 0);
     row->setSpacing(4);
-    row->addWidget(make_find_button(window, "Replace", COMMAND_REPLACE_MATCH, "Replace this match and find the next"));
-    row->addWidget(make_find_button(window, "Replace All", COMMAND_REPLACE_ALL, "Replace every match"));
-    row->addStretch();
+    // The two buttons fill the width of the options, count and arrows above them.
+    QToolButton *replace = make_find_button(window, "Replace", COMMAND_REPLACE_MATCH, "Replace this match and find the next");
+    QToolButton *replace_all = make_find_button(window, "Replace All", COMMAND_REPLACE_ALL, "Replace every match");
+    replace->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    replace_all->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    row->addWidget(replace);
+    row->addWidget(replace_all);
     window.replace_buttons->hide();
     grid->addWidget(window.replace_buttons, 1, 2, 1, 7);
 }
