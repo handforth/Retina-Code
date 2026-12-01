@@ -57,7 +57,7 @@
 
 static const QEvent::Type SEARCH_RESULTS_EVENT = QEvent::Type(QEvent::User + 2);    // RunPane's is User + 1
 static const qreal DOCUMENT_MARGIN = 5;    // the margin the editor gave its QTextDocument
-static const int CARET_WIDTH = 1;
+static const int CARET_WIDTH = 2;    // the line caret, in pixels, as Visual Studio Code draws it
 static const int GUTTER_WIDTH_WITHOUT_NUMBERS = 5;    // padding left of the text when line numbers are off, in pixels
 static const int VIM_FLASH_MILLISECONDS = 180;    // how long a yank's flash takes to fade, as in the AppKit editor
 static const int VIM_FLASH_FRAME_MILLISECONDS = 16;
@@ -697,8 +697,21 @@ static void ensure_visible(TextView &view, uint32_t position, bool center, bool 
     }
 }
 
-// The caret's rectangle at a position in Qt's content coordinates, as QWidgetTextControlPrivate::rectForPosition
-// gives it: wide enough to cover the next character in overwrite mode.
+// The line caret at a position in a line laid out at offset, as Visual Studio Code draws it: it straddles the place
+// between two characters, except at the line's start, where it starts at the text instead of going over its edge.
+// Its edges are on whole device pixels, so it's equally wide everywhere at any display scale.
+static QRectF line_caret_rect(const QTextLine &line, int position, QPointF offset, qreal pixel_ratio)
+{
+    qreal x = line.cursorToX(position);
+    qreal width = qMax(qreal(1), std::round(CARET_WIDTH * pixel_ratio));
+    qreal left = std::round((offset.x() + x) * pixel_ratio);
+    if (x - line.cursorToX(0) >= 1)
+        left -= std::floor(width / 2);
+    return QRectF(left / pixel_ratio, offset.y() + line.y(), width / pixel_ratio, line.height());
+}
+
+// The caret's rectangle at a position in Qt's content coordinates: the line caret, or in overwrite mode and Vim
+// outside insert mode the block over the next character.
 static QRectF caret_rect_in_content(TextView &view, uint32_t position)
 {
     uint32_t line = line_of_offset(view.text, position);
@@ -715,17 +728,16 @@ static QRectF caret_rect_in_content(TextView &view, uint32_t position)
     }
 
     QTextLine text_line = layout.lineForTextPosition(relative);
-    qreal x = text_line.cursorToX(relative);
-    // Overwrite mode and Vim outside insert mode draw a block over the next character, so the caret is its width.
-    qreal width = 0;
-    if (view.overwrite || (view.vim_on && !Vim::IsInsert(view.vim.mode))) {
-        if (relative < text_line.textLength() - text_line.textStart())
-            width = text_line.cursorToX(relative + 1) - x;
-        else
-            width = QFontMetrics(layout.font()).horizontalAdvance(u' ');
-    }
+    if (!view.overwrite && !(view.vim_on && !Vim::IsInsert(view.vim.mode)))
+        return line_caret_rect(text_line, relative, QPointF(0, top), view.viewport()->devicePixelRatioF());
 
-    return QRectF(x, top + text_line.y(), CARET_WIDTH + width, text_line.height());
+    // A block covers the next character, or a space at the line's end.
+    qreal x = text_line.cursorToX(relative), width;
+    if (relative < text_line.textLength() - text_line.textStart())
+        width = text_line.cursorToX(relative + 1) - x;
+    else
+        width = QFontMetrics(layout.font()).horizontalAdvance(u' ');
+    return QRectF(x, top + text_line.y(), width, text_line.height());
 }
 
 // QPlainTextEdit::cursorRect: in viewport coordinates, rounded to whole pixels.
@@ -3972,6 +3984,7 @@ static void paint_text(TextView &view, QPaintEvent *event)
     int caret_position = painted_caret_position(view);
     bool vim_block_caret = view.vim_on && !Vim::IsInsert(view.vim.mode);
     bool block_caret = view.overwrite || vim_block_caret;
+    qreal pixel_ratio = view.viewport()->devicePixelRatioF();
     std::vector<Vim::Range> vim_selected, matches;
     find_visible_highlights(view, vim_selected, matches);
     for (uint32_t line = view.top_line; line < line_count(view); ++line) {
@@ -3993,15 +4006,16 @@ static void paint_text(TextView &view, QPaintEvent *event)
             bool caret_as_block = draw_caret && block_caret && caret_position != end;
             layout.draw(&painter, offset, line_selections(view, line, caret_as_block, vim_selected, matches), dirty);
 
+            // Lines don't wrap, so each layout is one line.
+            QTextLine text_line = layout.lineAt(0);
             if (draw_caret && vim_block_caret && caret_position == end) {
                 // Vim's block at a line's end, or on a blank line, has no character to cover, so it's a space wide.
-                QTextLine text_line = layout.lineForTextPosition(end - start);
                 qreal space_width = QFontMetricsF(view.code_font).horizontalAdvance(u' ');
                 QRectF block(offset.x() + text_line.cursorToX(end - start), offset.y() + text_line.y(), space_width, text_line.height());
                 painter.fillRect(block, view.palette().text());
             } else if ((draw_caret && !caret_as_block) || (caret_position < -1 && composing_on(view, line))) {
                 int at = caret_position < -1 ? layout.preeditAreaPosition() - (caret_position + 2) : caret_position - start;
-                layout.drawCursor(&painter, offset, at, CARET_WIDTH);
+                painter.fillRect(line_caret_rect(text_line, at, offset, pixel_ratio), view.palette().text());
             }
 
             // The other cursors' carets blink with the caret.
@@ -4009,7 +4023,7 @@ static void paint_text(TextView &view, QPaintEvent *event)
                  cursor_start(view.cursors[index]) <= uint32_t(end); ++index) {
                 const Cursor &cursor = view.cursors[index];
                 if (!cursor.primary && cursor.head >= uint32_t(start) && cursor.head <= uint32_t(end))
-                    layout.drawCursor(&painter, offset, int(cursor.head) - start, CARET_WIDTH);
+                    painter.fillRect(line_caret_rect(text_line, int(cursor.head) - start, offset, pixel_ratio), view.palette().text());
             }
         }
 

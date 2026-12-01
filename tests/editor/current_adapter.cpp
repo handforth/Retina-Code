@@ -108,9 +108,17 @@ static void adapter_set_scroll(QWidget *editor, int x, int y)
     text_view(editor).verticalScrollBar()->setValue(y);
 }
 
+// The tests click just right of where this starts, which the reference's one-pixel caret started at the place between
+// two characters. This editor's caret straddles that place, so the rect is moved to start there, as the reference's did.
 static QRect adapter_caret_rect(QWidget *editor, int position)
 {
-    return caret_rect_at(text_view(editor), uint32_t(position));
+    TextView &view = text_view(editor);
+    QRect rect = caret_rect_at(view, uint32_t(position));
+    uint32_t line = line_of_offset(view.text, uint32_t(position));
+    QTextLayout layout(QString(), view.code_font, view.viewport());
+    lay_out_line(view, line, layout);
+    rect.moveLeft(qRound(layout.lineAt(0).cursorToX(int(uint32_t(position) - line_start(view, line)))) - horizontal_offset(view));
+    return rect;
 }
 
 static QWidget *adapter_mouse_target(QWidget *editor)
