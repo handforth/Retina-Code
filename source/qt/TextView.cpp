@@ -3829,16 +3829,6 @@ static QList<QTextLayout::FormatRange> line_selections(TextView &view, uint32_t 
     uint32_t start = line_start(view, line);
     int length = int(line_text(view.text, line).size()) + 1;
 
-    // The current line's background covers the line's layout, with its line break, or with any text being composed.
-    int current_length = composing_on(view, line) ? length - 1 + int(view.preedit.size()) : length;
-
-    if (line == caret_line(view)) {
-        QTextLayout::FormatRange current = {0, current_length, QTextCharFormat()};
-        current.format.setBackground(editor_color(view, view.theme->line));
-        current.format.setProperty(QTextFormat::FullWidthSelection, true);
-        selections.append(current);
-    }
-
     // Search matches: the selection's color, halfway to the background, under the selection itself.
     QTextCharFormat matched;
     matched.setBackground(editor_color(view, BlendColor(view.theme->paper, view.theme->selection, 50)));
@@ -3985,6 +3975,8 @@ static void paint_text(TextView &view, QPaintEvent *event)
     bool vim_block_caret = view.vim_on && !Vim::IsInsert(view.vim.mode);
     bool block_caret = view.overwrite || vim_block_caret;
     qreal pixel_ratio = view.viewport()->devicePixelRatioF();
+    uint32_t current_line = caret_line(view);
+    QColor current_line_color = editor_color(view, view.theme->line);
     std::vector<Vim::Range> vim_selected, matches;
     find_visible_highlights(view, vim_selected, matches);
     for (uint32_t line = view.top_line; line < line_count(view); ++line) {
@@ -4000,6 +3992,10 @@ static void paint_text(TextView &view, QPaintEvent *event)
         if (offset.y() + height >= dirty.top() && offset.y() <= dirty.bottom()) {
             if (!laid_out)
                 lay_out_line(view, line, layout);
+
+            // The current line's background spans the whole row, from the gutter on, under the text and its margin.
+            if (line == current_line)
+                painter.fillRect(QRectF(0, offset.y(), viewport.width(), height), current_line_color);
 
             int start = int(line_start(view, line)), end = int(line_end(view, line));
             bool draw_caret = caret_position >= start && caret_position <= end;
