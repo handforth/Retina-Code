@@ -22,26 +22,43 @@
 #include "qt/TextView.cpp"
 #include "qt/Window.cpp"
 
+#include <QLockFile>
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Retina Code"));
     use_dark_widgets(app);
 
-    // The settings live in the program's data folder: %APPDATA%\Retina Code on Windows.
-    QByteArray data_folder = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation).toUtf8();
-    settings_path = fs_path(byte_view(data_folder)) / "settings.ini";
+    // The settings and the session live in the program's data folder: %APPDATA%\Retina Code on Windows.
+    QString data_folder = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    QByteArray data_folder_bytes = data_folder.toUtf8();
+    settings_path = fs_path(byte_view(data_folder_bytes)) / "settings.ini";
     load_editor_settings();
 
-    EditorWindow *window = create_window();
-    window->show();
+    // One process at a time keeps the session, written a second after text stops changing and as the program quits.
+    // Another one, started while it runs, asks about changed tabs as it quits.
+    QDir().mkpath(data_folder);
+    QLockFile session_lock(data_folder + QStringLiteral("/session.lock"));
+    session_lock.setStaleLockTime(0);
+    QTimer session_timer;
+    QObject::connect(&session_timer, &QTimer::timeout, write_session_when_idle);
+    if (session_lock.tryLock(0)) {
+        start_session(data_folder);
+        session_timer.start(1000);
+    }
 
-    // Open the files named on the command line, or the sample files when there are none.
+    // The session's windows, or the sample files the first time. Files named on the command line open in the active
+    // window, beside the session's tabs.
     QStringList files = app.arguments().mid(1);
-    if (files.isEmpty())
-        load_samples(*window);
-    else
-        open_files(*window, files);
+    EditorWindow *window = restore_session();
+    if (!window) {
+        window = create_window();
+        window->show();
+        if (files.isEmpty())
+            load_samples(*window);
+    }
+    open_files(*window, files);
 
     return app.exec();
 }

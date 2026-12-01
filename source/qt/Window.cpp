@@ -720,12 +720,29 @@ static void select_tab(EditorWindow &window, TextView *view)
     view->setFocus();
 }
 
-// An empty tab named Untitled, then Untitled 2 and on, counting across windows.
+// Whether a tab in any window has this name.
+static bool is_tab_name_taken(const QString &name)
+{
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
+        if (!window)
+            continue;
+
+        for (int index = 0; index < window->tabs->count(); ++index) {
+            if (static_cast<TextView *>(window->tabs->widget(index))->name == name)
+                return true;
+        }
+    }
+
+    return false;
+}
+
+// An empty tab named Untitled, or Untitled 2 and on when a tab in any window, restored ones too, has that name.
 static void new_tab(EditorWindow &window)
 {
-    static int untitled_count = 0;
-    untitled_count += 1;
-    QString name = untitled_count == 1 ? QStringLiteral("Untitled") : QStringLiteral("Untitled %1").arg(untitled_count);
+    QString name = QStringLiteral("Untitled");
+    for (int number = 2; is_tab_name_taken(name); number += 1)
+        name = QStringLiteral("Untitled %1").arg(number);
     select_tab(window, add_tab(window, name, QString(), QString(), QString()));
 }
 
@@ -947,6 +964,177 @@ static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
     return true;
 }
 
+//
+// The session: every window and tab, kept in the program's data folder, so quitting never asks and never loses work.
+//
+
+// session_path is session.ini, which lists the windows and their tabs. Text that isn't in a file, unsaved changes or
+// text never saved, is in drafts_folder as <draft number>.txt. Both are empty unless this process owns the session,
+// which one process at a time does. The others ask about changed tabs as they quit.
+static QString session_path;
+static QString drafts_folder;
+static std::string written_session;             // session.ini as last written
+static std::vector<uint32_t> written_drafts;    // the drafts it names, and at first every draft file found
+static uint32_t next_draft_number = 1;
+static uint32_t session_version_total;          // the tabs' text versions added up, when the session was last looked at
+static bool session_ended;                      // the program is quitting, with the session written as it stays
+
+static const char *const LINE_ENDING_NAMES[] = {"lf", "crlf", "cr"};    // by LineEnding
+
+static QString draft_path(uint32_t number)
+{
+    return drafts_folder + QString::number(number) + QStringLiteral(".txt");
+}
+
+// Takes the session in a data folder, and numbers new drafts after the ones there.
+static void start_session(const QString &data_folder)
+{
+    session_path = data_folder + QStringLiteral("/session.ini");
+    drafts_folder = data_folder + QStringLiteral("/drafts/");
+    QDir().mkpath(drafts_folder);
+
+    QStringList names = QDir(drafts_folder).entryList({QStringLiteral("*.txt")}, QDir::Files);
+    for (const QString &name : names) {
+        bool is_number;
+        uint32_t number = name.chopped(4).toUInt(&is_number);
+        if (is_number) {
+            written_drafts.push_back(number);
+            next_draft_number = std::max(next_draft_number, number + 1);
+        }
+    }
+}
+
+// Writes the tab's text to its draft in one step, so a write that fails leaves the draft as it was.
+static bool write_draft(TextView &view)
+{
+    QByteArray bytes = QStringView(view.text.units.data(), qsizetype(view.text.units.size())).toUtf8();
+    QSaveFile file(draft_path(view.draft_number));
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        return false;
+
+    view.draft_text_version = view.text_version;
+    return true;
+}
+
+// Writes the drafts whose text changed, then session.ini if it changed, then deletes the drafts it no longer names.
+// Drafts go first, so session.ini never names one that isn't there. Says whether the session is written, which it
+// can't be without one. With when_idle, it writes nothing while text keeps changing from one call to the next, so
+// typing into a large file doesn't write it over and over, and only a failed write returns false.
+static bool write_session(bool when_idle)
+{
+    if (session_path.isEmpty())
+        return false;
+    if (session_ended)
+        return true;
+
+    // The windows, the active one last so it opens on top.
+    std::vector<EditorWindow *> windows;
+    EditorWindow *active = dynamic_cast<EditorWindow *>(QApplication::activeWindow());
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
+        if (window && window != active && window->isVisible())
+            windows.push_back(window);
+    }
+    if (active && active->isVisible())
+        windows.push_back(active);
+
+    // session.ini: a window line, then each tab's fields, ending with its tab line.
+    std::string session;
+    std::vector<uint32_t> drafts;
+    std::vector<TextView *> stale_drafts;
+    uint32_t version_total = 0;
+    for (EditorWindow *window : windows) {
+        session += "window = ";
+        session += window->saveGeometry().toHex().constData();
+        session += '\n';
+
+        for (int index = 0; index < window->tabs->count(); ++index) {
+            TextView &view = *static_cast<TextView *>(window->tabs->widget(index));
+            version_total += view.text_version;
+
+            // Text that isn't in its file has a draft. A new draft takes a number, and a version the text isn't at,
+            // so it's written.
+            if (!view.file_path.isEmpty() && !view.text.modified) {
+                view.draft_number = 0;
+            } else {
+                if (!view.draft_number) {
+                    view.draft_number = next_draft_number;
+                    view.draft_text_version = view.text_version - 1;
+                    next_draft_number += 1;
+                }
+                if (view.draft_text_version != view.text_version)
+                    stale_drafts.push_back(&view);
+                drafts.push_back(view.draft_number);
+            }
+
+            char fields[256];
+            std::snprintf(fields, sizeof fields,
+                          "draft = %u\nmodified = %s\nline_ending = %s\nbom = %s\ncaret = %u\nanchor = %u\ntop_line = %u\ncurrent = %s\n",
+                          view.draft_number, view.text.modified ? "true" : "false", LINE_ENDING_NAMES[int(view.file_format.newline)],
+                          view.file_format.bom ? "true" : "false", view.caret, view.anchor, view.top_line,
+                          &view == active_view(*window) ? "true" : "false");
+            session += fields;
+            if (!view.file_path.isEmpty()) {
+                session += "file = ";
+                session += view.language_path.constData();
+                session += '\n';
+            }
+            if (view.mode != Language::Count) {
+                session += "language = ";
+                session += language_info(view.mode).name;
+                session += '\n';
+            }
+            session += "tab = ";
+            session += view.name.toUtf8().constData();
+            session += '\n';
+        }
+    }
+
+    // Text that changed since the last look is still being typed, so it waits.
+    bool text_changed = version_total != session_version_total;
+    session_version_total = version_total;
+    if (when_idle && text_changed)
+        return true;
+
+    for (TextView *view : stale_drafts) {
+        if (!write_draft(*view))
+            return false;
+    }
+    if (session == written_session)
+        return true;
+
+    QSaveFile file(session_path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(session.data(), qint64(session.size())) != qint64(session.size()) ||
+        !file.commit())
+        return false;
+
+    // The drafts session.ini no longer names go: their tabs were saved or closed.
+    for (uint32_t number : written_drafts) {
+        bool is_named = false;
+        for (uint32_t draft : drafts)
+            is_named = is_named || draft == number;
+        if (!is_named)
+            QFile::remove(draft_path(number));
+    }
+    written_session = session;
+    written_drafts = drafts;
+    return true;
+}
+
+// The session timer's tick.
+static void write_session_when_idle()
+{
+    write_session(true);
+}
+
+// The program is quitting: the session is written now and stays as it is. Says whether it was, which it can't be
+// without a session.
+static bool end_session()
+{
+    session_ended = write_session(false);
+    return session_ended;
+}
+
 // Asks whether to save a tab's changes before it closes. Says whether it may close.
 static bool confirm_close_tab(EditorWindow &window, TextView *view)
 {
@@ -984,7 +1172,8 @@ static void close_tab(EditorWindow &window, TextView *view, bool ask)
     delete view;
 }
 
-// Exit: every window asks about its changed tabs, this one first, and a Cancel anywhere keeps them all open.
+// Exit: the session keeps every tab as it is. Without one, every window asks about its changed tabs, this one first,
+// and a Cancel anywhere keeps them all open.
 static void quit_application(EditorWindow &window)
 {
     std::vector<EditorWindow *> windows;
@@ -995,9 +1184,11 @@ static void quit_application(EditorWindow &window)
             windows.push_back(other);
     }
 
-    for (EditorWindow *each : windows) {
-        if (!confirm_close(*each))
-            return;
+    if (!end_session()) {
+        for (EditorWindow *each : windows) {
+            if (!confirm_close(*each))
+                return;
+        }
     }
     for (EditorWindow *each : windows) {
         each->close_approved = true;
@@ -1466,6 +1657,124 @@ static void new_window()
     window->activateWindow();
 }
 
+// A tab as session.ini describes it, gathered field by field until its tab line.
+struct SessionTab {
+    QString file_path;           // the file the tab shows, or empty for text never saved
+    int draft_number = 0;        // the draft its text is in, or 0 when its text is its file's
+    bool is_modified = false;
+    bool is_current = false;
+    FileFormat file_format;
+    Language mode = Language::Count;
+    int caret = 0, anchor = 0, top_line = 0;
+};
+
+// A place in the text saved with the session: inside the text, and not between the halves of a surrogate pair, since
+// the file may have changed since.
+static uint32_t restored_offset(const TextView &view, int offset)
+{
+    const std::vector<char16_t> &units = view.text.units;
+    uint32_t at = uint32_t(std::clamp(offset, 0, int(units.size())));
+    if (at > 0 && at < units.size() && QChar::isLowSurrogate(units[at]) && QChar::isHighSurrogate(units[at - 1]))
+        at -= 1;
+    return at;
+}
+
+// Opens a tab with its draft's text, or its file's when it has no draft. A tab whose file is gone and had no unsaved
+// changes is left out, since there's nothing in it to keep.
+static void restore_tab(EditorWindow &window, const SessionTab &tab, const QString &name)
+{
+    QFile draft(draft_path(uint32_t(tab.draft_number)));
+    bool has_draft = tab.draft_number > 0 && draft.open(QIODevice::ReadOnly);
+    TextView *view;
+    if (!has_draft) {
+        QString error;
+        view = open_file(window, tab.file_path, error);
+        if (!view)
+            return;
+    } else if (tab.file_path.isEmpty()) {
+        view = add_tab(window, name, QString::fromUtf8(draft.readAll()), QString(), QString());
+    } else {
+        QFileInfo info(tab.file_path);
+        view = add_tab(window, info.fileName(), QString::fromUtf8(draft.readAll()), info.absoluteFilePath(), resolved_path(info));
+        view->file_format = tab.file_format;
+    }
+
+    if (tab.mode != Language::Count)
+        set_language_mode(*view, tab.mode);
+    if (has_draft) {
+        if (tab.is_modified)
+            mark_view_modified(*view);
+        view->draft_number = uint32_t(tab.draft_number);
+        view->draft_text_version = view->text_version;
+    }
+
+    set_selection(*view, restored_offset(*view, tab.anchor), restored_offset(*view, tab.caret));
+    set_top_line(*view, uint32_t(std::max(tab.top_line, 0)), 0);
+    if (tab.is_current)
+        window.tabs->setCurrentWidget(view);
+}
+
+// Opens the windows and tabs session.ini lists, each window shown once its tabs are in. Returns the last window, which
+// was the active one, or null when there's no session.
+static EditorWindow *restore_session()
+{
+    QFile file(session_path);
+    if (session_path.isEmpty() || !file.open(QIODevice::ReadOnly))
+        return nullptr;
+    QByteArray bytes = file.readAll();
+
+    EditorWindow *window = nullptr;
+    SessionTab tab;
+    size_t at = 0;
+    std::string_view name, value;
+    while (read_setting_line(byte_view(bytes), at, name, value)) {
+        QString text = QString::fromUtf8(value.data(), qsizetype(value.size()));
+        if (name == "window") {
+            if (window)
+                window->show();
+            window = create_window();
+            window->restoreGeometry(QByteArray::fromHex(text.toLatin1()));
+        } else if (name == "tab") {
+            if (window)
+                restore_tab(*window, tab, text);
+            tab = SessionTab();
+        } else if (name == "file") {
+            tab.file_path = text;
+        } else if (name == "draft") {
+            read_setting_int(value, tab.draft_number);
+        } else if (name == "modified") {
+            read_setting_bool(value, tab.is_modified);
+        } else if (name == "line_ending") {
+            for (int ending = 0; ending < 3; ++ending) {
+                if (value == LINE_ENDING_NAMES[ending])
+                    tab.file_format.newline = LineEnding(ending);
+            }
+        } else if (name == "bom") {
+            read_setting_bool(value, tab.file_format.bom);
+        } else if (name == "caret") {
+            read_setting_int(value, tab.caret);
+        } else if (name == "anchor") {
+            read_setting_int(value, tab.anchor);
+        } else if (name == "top_line") {
+            read_setting_int(value, tab.top_line);
+        } else if (name == "current") {
+            read_setting_bool(value, tab.is_current);
+        } else if (name == "language") {
+            for (int language = 0; language < int(Language::Count); ++language) {
+                if (value == language_info(Language(language)).name)
+                    tab.mode = Language(language);
+            }
+        }
+    }
+
+    if (window) {
+        window->show();
+        if (active_view(*window))
+            select_tab(*window, active_view(*window));
+    }
+    return window;
+}
+
 // The Edit menu acts on the output pane, with its own functions, while the pane has focus.
 static void run_edit_menu_command(EditorWindow &window, EditCommand command)
 {
@@ -1703,10 +2012,19 @@ bool EditorWindow::eventFilter(QObject *object, QEvent *event)
     return true;
 }
 
-// Closing asks about changed tabs, unless Exit did already.
+// Closing the last window quits, and the session keeps its tabs as they are. Closing a window while others stay
+// open, or quitting without a session, asks about its changed tabs, unless Exit did already.
 void EditorWindow::closeEvent(QCloseEvent *event)
 {
-    if (!close_approved && !confirm_close(*this)) {
+    bool is_last_window = true;
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *other = dynamic_cast<EditorWindow *>(widget);
+        if (other && other != this && other->isVisible())
+            is_last_window = false;
+    }
+
+    bool may_close = close_approved || (is_last_window && end_session());
+    if (!may_close && !confirm_close(*this)) {
         event->ignore();
         return;
     }

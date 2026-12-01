@@ -33,26 +33,36 @@ static void read_setting_bool(std::string_view text, bool &value)
         value = false;
 }
 
+// The next "name = value" line from at on, which moves past it. Lines without '=' are skipped. False at the end.
+static bool read_setting_line(std::string_view bytes, size_t &at, std::string_view &name, std::string_view &value)
+{
+    while (at < bytes.size()) {
+        size_t line_end = bytes.find('\n', at);
+        if (line_end == std::string_view::npos)
+            line_end = bytes.size();
+        std::string_view line = bytes.substr(at, line_end - at);
+        at = line_end + 1;
+
+        size_t equals = line.find('=');
+        if (equals != std::string_view::npos) {
+            name = trim_spaces(line.substr(0, equals));
+            value = trim_spaces(line.substr(equals + 1));
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void read_settings(const fs::path &path, EditorSettings &settings)
 {
     std::string bytes;
     if (!read_file(path, bytes))
         return;
 
-    size_t line_start = 0;
-    while (line_start < bytes.size()) {
-        size_t line_end = bytes.find('\n', line_start);
-        if (line_end == std::string::npos)
-            line_end = bytes.size();
-        std::string_view line(bytes.data() + line_start, line_end - line_start);
-        line_start = line_end + 1;
-
-        size_t equals = line.find('=');
-        if (equals == std::string_view::npos)
-            continue;
-        std::string_view name = trim_spaces(line.substr(0, equals));
-        std::string_view value = trim_spaces(line.substr(equals + 1));
-
+    size_t at = 0;
+    std::string_view name, value;
+    while (read_setting_line(bytes, at, name, value)) {
         if (name == "theme")
             settings.theme_name.assign(value);
         else if (name == "font_size")

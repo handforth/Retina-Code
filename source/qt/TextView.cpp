@@ -258,6 +258,11 @@ public:
     uint32_t text_version;
     bool was_modified;
 
+    // The session's draft of the text, for text that isn't in a file: its number, or 0 for none, and the text_version
+    // it holds.
+    uint32_t draft_number;
+    uint32_t draft_text_version;
+
     TextViewGutter *gutter;
     bool show_line_numbers;       // the gutter shows them; without them it's only a little padding
 
@@ -1321,6 +1326,15 @@ static void mark_view_saved(TextView &view)
         view.was_modified = false;
         notify_window(view, VIEW_MODIFIED_CHANGED);
     }
+}
+
+// The text came back from a draft of unsaved changes, so it counts as modified until it's saved, whatever undo does.
+static void mark_view_modified(TextView &view)
+{
+    view.text.saved_undo_position = NO_POSITION;
+    view.text.modified = true;
+    view.was_modified = true;
+    notify_window(view, VIEW_MODIFIED_CHANGED);
 }
 
 //
@@ -4573,6 +4587,8 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
     notify_context = nullptr;
     text_version = 0;
     was_modified = false;
+    draft_number = 0;
+    draft_text_version = 0;
 
     gutter = new TextViewGutter(this);
     show_line_numbers = true;
