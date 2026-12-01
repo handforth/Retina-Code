@@ -4070,8 +4070,9 @@ static void paint_text(TextView &view, QPaintEvent *event)
                 lay_out_line(view, line, layout);
 
             // The current line's background spans the whole row, from the gutter on, under the text and its margin.
+            // The row is the line's own height: the last line's block also holds the bottom margin, which stays paper.
             if (line == current_line)
-                painter.fillRect(QRectF(0, offset.y(), viewport.width(), height), current_line_color);
+                painter.fillRect(QRectF(0, offset.y(), viewport.width(), view.line_sizes[line].height), current_line_color);
 
             int start = int(line_start(view, line)), end = int(line_end(view, line));
             bool draw_caret = caret_position >= start && caret_position <= end;
@@ -4135,18 +4136,20 @@ void TextViewGutter::paintEvent(QPaintEvent *event)
         painter.setFont(view.code_font);
     }
 
-    // Each line's number sits beside its text, from the top line down.
+    // Each line's number sits on its text's baseline, the font's ascent below the line's top, ending 8 px before the
+    // divider. The current line's row is the line's own height, without the bottom margin the last line's block holds.
+    QFontMetricsF metrics(view.code_font);
     uint32_t active = caret_line(view);
     qreal top = content_offset(view).y();
     for (uint32_t line = view.top_line; line < line_count(view) && top <= dirty.bottom(); ++line) {
         int height = line_block_height(view, line);
         if (top + height >= dirty.top()) {
-            QRectF row(0, top, row_width, height);
             if (line == active)
-                painter.fillRect(row, editor_color(view, view.theme->line));
+                painter.fillRect(QRectF(0, top, row_width, view.line_sizes[line].height), editor_color(view, view.theme->line));
             if (numbers) {
+                QString number = QString::number(line + 1);
                 painter.setPen(editor_color(view, line == active ? view.theme->activeNumber : view.theme->lineNumber));
-                painter.drawText(row.adjusted(0, 0, -8, 0), Qt::AlignRight | Qt::AlignVCenter, QString::number(line + 1));
+                painter.drawText(QPointF(row_width - 8 - metrics.horizontalAdvance(number), top + metrics.ascent()), number);
             }
         }
         top += height;
