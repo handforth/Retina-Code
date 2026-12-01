@@ -1335,6 +1335,7 @@ static EditorWindow *create_window(const EditorWindow *opener)
     // The status bar: the caret's line and column, the language picker, the encoding and font size, and on Windows
     // the memory. The picker lists Auto Detect, Plain Text, then the other languages by name.
     window->position_label = new QLabel(window);
+    window->position_label->setContentsMargins(3, 0, 0, 0);
     window->language_picker = new QComboBox(window);
     window->language_picker->setAccessibleName(QStringLiteral("Language"));
     window->language_picker->setToolTip(QStringLiteral("Choose this tab's language mode."));
