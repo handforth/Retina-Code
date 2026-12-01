@@ -352,6 +352,11 @@ static std::string_view byte_view(const QByteArray &bytes)
     return std::string_view(bytes.constData(), size_t(bytes.size()));
 }
 
+static fs::path fs_path(const QString &path)
+{
+    return fs::path(std::u16string_view(reinterpret_cast<const char16_t *>(path.utf16()), size_t(path.size())));
+}
+
 static TextView *active_view(const EditorWindow &window)
 {
     return static_cast<TextView *>(window.tabs->currentWidget());
@@ -361,6 +366,8 @@ static QString tab_label(const TextView &view)
 {
     QString label = view.name;
     label.replace(u'&', QStringLiteral("&&"));
+    if (view.file_missing)
+        label += QStringLiteral(" (deleted)");
     return view.text.modified ? QStringLiteral("* ") + label : label;
 }
 
@@ -828,6 +835,35 @@ static TextView *tab_for_path(EditorWindow &window, const QString &path)
     return nullptr;
 }
 
+static bool read_entire_file(const QString &path, QByteArray &bytes, QString &error)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        error = file.errorString();
+        return false;
+    }
+    bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError) {
+        error = file.errorString();
+        return false;
+    }
+
+    return true;
+}
+
+// A UTF-8 file never has more UTF-16 units than bytes, so it decodes straight into the text. False for bytes that
+// aren't UTF-8 text.
+static bool decode_text(const QByteArray &bytes, QString &text, FileFormat &format)
+{
+    text.resize(bytes.size());
+    size_t unit_count;
+    if (!decode_text_file(byte_view(bytes), reinterpret_cast<char16_t *>(text.data()), unit_count, format))
+        return false;
+
+    text.truncate(qsizetype(unit_count));
+    return true;
+}
+
 // Opens a file in a new tab, or finds the tab that has it. The error says why a file can't open: it's missing,
 // unreadable, or not UTF-8 text.
 static TextView *open_file(EditorWindow &window, const QString &path, QString &error)
@@ -844,29 +880,21 @@ static TextView *open_file(EditorWindow &window, const QString &path, QString &e
     if (open)
         return open;
 
-    QFile file(source);
-    if (!file.open(QIODevice::ReadOnly)) {
-        error = file.errorString();
+    // The stamp comes first, so a write that lands during the read shows as a change at the next check.
+    FileStamp stamp = read_file_stamp(fs_path(file_path));
+    QByteArray bytes;
+    if (!read_entire_file(source, bytes, error))
         return nullptr;
-    }
-    QByteArray bytes = file.readAll();
-    if (file.error() != QFileDevice::NoError) {
-        error = file.errorString();
-        return nullptr;
-    }
-
-    // A UTF-8 file never has more UTF-16 units than bytes, so it decodes straight into the tab's text.
-    QString text(bytes.size(), Qt::Uninitialized);
-    size_t unit_count;
+    QString text;
     FileFormat format;
-    if (!decode_text_file(byte_view(bytes), reinterpret_cast<char16_t *>(text.data()), unit_count, format)) {
+    if (!decode_text(bytes, text, format)) {
         error = QStringLiteral("Choose a UTF-8 text file.");
         return nullptr;
     }
-    text.truncate(qsizetype(unit_count));
 
     TextView *view = add_tab(window, info.fileName(), text, source, file_path);
     view->file_format = format;
+    view->file_stamp = stamp;
     return view;
 }
 
@@ -907,14 +935,97 @@ static QString write_file(const TextView &view, const QString &path)
     return QString();
 }
 
-// Saves the tab to its file, or to a file the user picks for Save As or when it has none. Says whether it saved.
+// Makes the tab's text its file's again, after the file changed on disk. stamp is the file's, read before the file is.
+// A file that can't be read now, while something writes or locks it, is left for the next check; one that's no
+// longer text leaves the tab's text as it is, counted as modified, so Save asks before writing over it. Says whether
+// the text is the file's.
+static bool reload_tab(TextView &view, FileStamp stamp)
+{
+    QByteArray bytes;
+    QString error;
+    if (!read_entire_file(view.file_path, bytes, error))
+        return false;
+    QString text;
+    FileFormat format;
+    if (!decode_text(bytes, text, format)) {
+        mark_view_modified(view);
+        return false;
+    }
+    bytes.clear();
+
+    reload_view_text(view, view_of(text));
+    view.file_format = format;
+    view.file_stamp = stamp;
+    return true;
+}
+
+// Compares tabs' files with the versions their text came from: every tab, or the tab each window shows. Asking the
+// file system about a file can take tens of microseconds (57 us measured on Windows), so only the shown tabs are
+// checked every second, and every tab as the editor comes to the front and as it quits. A tab without unsaved changes
+// takes up a changed file, as Visual Studio Code does, unless text is being composed or a Vim change is open, which
+// the next check waits out. A tab with unsaved changes is left for Save to ask about. A missing file marks its tab
+// deleted, and the text counts as unsaved until the file comes back.
+static void check_files_on_disk(bool every_tab)
+{
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
+        if (!window || !window->isVisible())
+            continue;
+
+        int first = every_tab ? 0 : window->tabs->currentIndex();
+        int end = every_tab ? window->tabs->count() : first + 1;
+        for (int index = std::max(first, 0); index < end; ++index) {
+            TextView &view = *static_cast<TextView *>(window->tabs->widget(index));
+            if (view.file_path.isEmpty())
+                continue;
+
+            FileStamp stamp = read_file_stamp(fs_path(view.file_path));
+            bool is_missing = stamp.size < 0;
+            if (is_missing != view.file_missing) {
+                view.file_missing = is_missing;
+                window->tabs->setTabText(index, tab_label(view));
+            }
+
+            bool is_busy = view.preedit_position >= 0 || (view.vim_on && view.vim.change);
+            if (!is_missing && !view.text.modified && !is_busy && !is_same_file_stamp(stamp, view.file_stamp))
+                reload_tab(view, stamp);
+        }
+    }
+}
+
+// The file changed on disk since the tab's text last matched it, and the text has changes of its own. Overwrite
+// writes them over the file. Revert takes the file's version, with the changes one Undo away. Says whether to go on
+// saving.
+static bool confirm_overwrite_changed_file(EditorWindow &window, TextView &view, FileStamp stamp)
+{
+    QMessageBox message(QMessageBox::Warning, QStringLiteral("File Changed on Disk"),
+                        QStringLiteral("%1 changed on disk since it was opened or saved.").arg(view.name), QMessageBox::Cancel, &window);
+    message.setTextFormat(Qt::PlainText);
+    message.setInformativeText(QStringLiteral("Overwrite it with your changes, or revert to the file on disk? After a revert, Undo brings your changes back."));
+    QPushButton *overwrite = message.addButton(QStringLiteral("Overwrite"), QMessageBox::AcceptRole);
+    QPushButton *revert = message.addButton(QStringLiteral("Revert"), QMessageBox::DestructiveRole);
+    message.exec();
+
+    if (message.clickedButton() == revert && !reload_tab(view, stamp))
+        show_warning(window, QStringLiteral("Could Not Revert"), QStringLiteral("%1 can't be read as UTF-8 text right now.").arg(view.name), QString());
+    return message.clickedButton() == overwrite;
+}
+
+// Saves the tab to its file, or to a file the user picks for Save As or when it has none. A deleted file is written
+// again. Says whether it saved.
 static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
 {
     if (!view)
         return false;
     choose_path = choose_path || view->file_path.isEmpty();
-    if (!choose_path && !view->text.modified)
+    if (!choose_path && !view->text.modified && !view->file_missing)
         return true;
+
+    if (!choose_path) {
+        FileStamp stamp = read_file_stamp(fs_path(view->file_path));
+        if (stamp.size >= 0 && !is_same_file_stamp(stamp, view->file_stamp) && !confirm_overwrite_changed_file(window, *view, stamp))
+            return false;
+    }
 
     QString path = view->file_path;
     if (choose_path) {
@@ -957,6 +1068,8 @@ static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
         window.tabs->setTabToolTip(tab, QDir::toNativeSeparators(info.absoluteFilePath()));
     }
 
+    view->file_stamp = read_file_stamp(fs_path(view->file_path));
+    view->file_missing = false;
     mark_view_saved(*view);
     window.tabs->setTabText(tab, tab_label(*view));
     if (view == active_view(window))
@@ -1050,11 +1163,10 @@ static bool write_session(bool when_idle)
 
         for (int index = 0; index < window->tabs->count(); ++index) {
             TextView &view = *static_cast<TextView *>(window->tabs->widget(index));
-            version_total += view.text_version;
 
-            // Text that isn't in its file has a draft. A new draft takes a number, and a version the text isn't at,
-            // so it's written.
-            if (!view.file_path.isEmpty() && !view.text.modified) {
+            // Text that isn't in its file has a draft, whose text versions count toward the wait for typing. A new
+            // draft takes a number, and a version the text isn't at, so it's written.
+            if (!view.file_path.isEmpty() && !view.text.modified && !view.file_missing) {
                 view.draft_number = 0;
             } else {
                 if (!view.draft_number) {
@@ -1065,13 +1177,16 @@ static bool write_session(bool when_idle)
                 if (view.draft_text_version != view.text_version)
                     stale_drafts.push_back(&view);
                 drafts.push_back(view.draft_number);
+                version_total += view.text_version;
             }
 
-            char fields[256];
+            char fields[320];
             std::snprintf(fields, sizeof fields,
-                          "draft = %u\nmodified = %s\nline_ending = %s\nbom = %s\ncaret = %u\nanchor = %u\ntop_line = %u\ncurrent = %s\n",
+                          "draft = %u\nmodified = %s\nline_ending = %s\nbom = %s\nfile_time = %lld\nfile_size = %lld\n"
+                          "caret = %u\nanchor = %u\ntop_line = %u\ncurrent = %s\n",
                           view.draft_number, view.text.modified ? "true" : "false", LINE_ENDING_NAMES[int(view.file_format.newline)],
-                          view.file_format.bom ? "true" : "false", view.caret, view.anchor, view.top_line,
+                          view.file_format.bom ? "true" : "false", (long long)view.file_stamp.write_time,
+                          (long long)view.file_stamp.size, view.caret, view.anchor, view.top_line,
                           &view == active_view(*window) ? "true" : "false");
             session += fields;
             if (!view.file_path.isEmpty()) {
@@ -1121,16 +1236,28 @@ static bool write_session(bool when_idle)
     return true;
 }
 
-// The session timer's tick.
-static void write_session_when_idle()
+// Every second: the shown tabs' files while the editor is in front, and the session.
+static void check_files_and_write_session()
 {
+    if (QGuiApplication::applicationState() == Qt::ApplicationActive)
+        check_files_on_disk(false);
     write_session(true);
+}
+
+// Coming to the front, the editor takes up at once what changed on disk while it was behind.
+static void application_state_changed(Qt::ApplicationState state)
+{
+    if (state == Qt::ApplicationActive)
+        check_files_on_disk(true);
 }
 
 // The program is quitting: the session is written now and stays as it is. Says whether it was, which it can't be
 // without a session.
 static bool end_session()
 {
+    // A file deleted behind a tab nobody looked at leaves the text as the only copy, which the session keeps.
+    if (!session_path.isEmpty() && !session_ended)
+        check_files_on_disk(true);
     session_ended = write_session(false);
     return session_ended;
 }
@@ -1138,11 +1265,11 @@ static bool end_session()
 // Asks whether to save a tab's changes before it closes. Says whether it may close.
 static bool confirm_close_tab(EditorWindow &window, TextView *view)
 {
-    if (!view->text.modified)
+    if (!view->text.modified && !view->file_missing)
         return true;
 
-    QMessageBox::StandardButton choice = QMessageBox::question(&window, QStringLiteral("Unsaved Changes"),
-                                                               QStringLiteral("Save changes to %1?").arg(view->name),
+    QString question = view->text.modified ? QStringLiteral("Save changes to %1?") : QStringLiteral("%1 was deleted on disk. Save it?");
+    QMessageBox::StandardButton choice = QMessageBox::question(&window, QStringLiteral("Unsaved Changes"), question.arg(view->name),
                                                                QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
                                                                QMessageBox::Cancel);
     if (choice == QMessageBox::Save)
@@ -1481,7 +1608,7 @@ static void run_current_file(EditorWindow &window)
     show_output(window);
     window.run_view = view;
     window.run_path = saved_path(*view);
-    if (window.run_path.isEmpty() || view->text.modified) {
+    if (window.run_path.isEmpty() || view->text.modified || view->file_missing) {
         QByteArray bytes = source_bytes(*view);
         run_file(*window.run_pane, view->text.language, window.run_path, view->name, &bytes);
     } else {
@@ -1664,6 +1791,7 @@ struct SessionTab {
     bool is_modified = false;
     bool is_current = false;
     FileFormat file_format;
+    FileStamp file_stamp;        // the file as the draft's text last matched it
     Language mode = Language::Count;
     int caret = 0, anchor = 0, top_line = 0;
 };
@@ -1697,6 +1825,7 @@ static void restore_tab(EditorWindow &window, const SessionTab &tab, const QStri
         QFileInfo info(tab.file_path);
         view = add_tab(window, info.fileName(), QString::fromUtf8(draft.readAll()), info.absoluteFilePath(), resolved_path(info));
         view->file_format = tab.file_format;
+        view->file_stamp = tab.file_stamp;
     }
 
     if (tab.mode != Language::Count)
@@ -1751,6 +1880,10 @@ static EditorWindow *restore_session()
             }
         } else if (name == "bom") {
             read_setting_bool(value, tab.file_format.bom);
+        } else if (name == "file_time") {
+            read_setting_int64(value, tab.file_stamp.write_time);
+        } else if (name == "file_size") {
+            read_setting_int64(value, tab.file_stamp.size);
         } else if (name == "caret") {
             read_setting_int(value, tab.caret);
         } else if (name == "anchor") {
@@ -1892,8 +2025,10 @@ void EditorWindow::command_chosen(QAction *action)
     }
 }
 
+// A tab coming into view shows its file as it is on disk now.
 void EditorWindow::tab_changed()
 {
+    check_files_on_disk(false);
     show_active_tab(*this);
 }
 

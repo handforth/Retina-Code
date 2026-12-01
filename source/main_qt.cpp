@@ -32,21 +32,21 @@ int main(int argc, char **argv)
 
     // The settings and the session live in the program's data folder: %APPDATA%\Retina Code on Windows.
     QString data_folder = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    QByteArray data_folder_bytes = data_folder.toUtf8();
-    settings_path = fs_path(byte_view(data_folder_bytes)) / "settings.ini";
+    settings_path = fs_path(data_folder) / "settings.ini";
     load_editor_settings();
 
     // One process at a time keeps the session, written a second after text stops changing and as the program quits.
-    // Another one, started while it runs, asks about changed tabs as it quits.
+    // Another one, started while it runs, asks about changed tabs as it quits. Every process checks its tabs' files
+    // each second while it's in front, and as it comes to the front.
     QDir().mkpath(data_folder);
     QLockFile session_lock(data_folder + QStringLiteral("/session.lock"));
     session_lock.setStaleLockTime(0);
-    QTimer session_timer;
-    QObject::connect(&session_timer, &QTimer::timeout, write_session_when_idle);
-    if (session_lock.tryLock(0)) {
+    if (session_lock.tryLock(0))
         start_session(data_folder);
-        session_timer.start(1000);
-    }
+    QTimer second_timer;
+    QObject::connect(&second_timer, &QTimer::timeout, check_files_and_write_session);
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, application_state_changed);
+    second_timer.start(1000);
 
     // The session's windows, or the sample files the first time. Files named on the command line open in the active
     // window, beside the session's tabs.

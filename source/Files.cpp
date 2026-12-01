@@ -4,9 +4,49 @@
 
 #include <fstream>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 fs::path fs_path(std::string_view path)
 {
     return fs::path(std::u8string_view(reinterpret_cast<const char8_t *>(path.data()), path.size()));
+}
+
+// On Windows, GetFileAttributesExW answers by path without opening the file, half the time of std::filesystem's two
+// calls. Elsewhere directory_entry asks the system once.
+FileStamp read_file_stamp(const fs::path &path)
+{
+    FileStamp stamp;
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        return stamp;
+
+    stamp.write_time = int64_t((uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime);
+    stamp.size = int64_t((uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
+#else
+    std::error_code error;
+    fs::directory_entry entry(path, error);
+    if (error || !entry.is_regular_file(error))
+        return stamp;
+
+    uintmax_t size = entry.file_size(error);
+    fs::file_time_type write_time = entry.last_write_time(error);
+    if (error)
+        return FileStamp();
+
+    stamp.write_time = int64_t(write_time.time_since_epoch().count());
+    stamp.size = int64_t(size);
+#endif
+    return stamp;
+}
+
+bool is_same_file_stamp(FileStamp a, FileStamp b)
+{
+    return a.write_time == b.write_time && a.size == b.size;
 }
 
 bool read_file(const fs::path &path, std::string &bytes)

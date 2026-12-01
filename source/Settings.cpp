@@ -25,6 +25,14 @@ static void read_setting_int(std::string_view text, int &value)
         value = number;
 }
 
+static void read_setting_int64(std::string_view text, int64_t &value)
+{
+    int64_t number;
+    std::from_chars_result result = std::from_chars(text.data(), text.data() + text.size(), number);
+    if (result.ec == std::errc() && result.ptr == text.data() + text.size())
+        value = number;
+}
+
 static void read_setting_bool(std::string_view text, bool &value)
 {
     if (text == "true")

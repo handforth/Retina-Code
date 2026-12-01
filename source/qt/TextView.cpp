@@ -164,6 +164,8 @@ public:
     QString name;
     QString file_path;            // the file the text is saved to, or empty for a new one
     FileFormat file_format;
+    FileStamp file_stamp;         // the file as it was when the text last matched it: opened, saved or read again
+    bool file_missing;            // the file was gone at the last check, so the text is the only copy
     QByteArray language_path;     // the path language detection reads, with forward slashes
     bool detects_from_text;       // the path names no language, so the first lines decide it
     Language mode;                // the language chosen in the picker, or Language::Count to detect it
@@ -1328,7 +1330,8 @@ static void mark_view_saved(TextView &view)
     }
 }
 
-// The text came back from a draft of unsaved changes, so it counts as modified until it's saved, whatever undo does.
+// The text differs from its file, though no edit made it so: it came back from a draft of unsaved changes, or the
+// file stopped being text. It counts as modified until it's saved, whatever undo does.
 static void mark_view_modified(TextView &view)
 {
     view.text.saved_undo_position = NO_POSITION;
@@ -2933,6 +2936,65 @@ static void replace_all_matches(TextView &view, const QRegularExpression &expres
     react_to_text_change(view);
     set_caret(view, uint32_t(caret), false);
     caret_moved(view);
+}
+
+// Where a place in the text goes when a reload makes [start, start + removed) added units: places before stay, places
+// after move with the text, and places inside keep their distance from the start, as far as the new units reach, so
+// a caret in a rewritten file stays about where it was.
+static uint32_t offset_after_reload(uint32_t offset, uint32_t start, uint32_t removed, uint32_t added)
+{
+    if (offset <= start)
+        return offset;
+    if (offset >= start + removed)
+        return offset - removed + added;
+    return start + std::min(offset - start, added);
+}
+
+// The text becomes its file's units, which changed on disk, and counts as saved. Only the part between the common
+// start and end is replaced, never splitting a surrogate pair, as one undo step that Undo takes back. The caret, the
+// other cursors and the scroll stay with the text around them.
+static void reload_view_text(TextView &view, std::u16string_view units)
+{
+    const char16_t *old_units = view.text.units.data();
+    size_t old_length = view.text.units.size();
+    size_t shorter = std::min(old_length, units.size());
+    size_t prefix = 0;
+    while (prefix < shorter && old_units[prefix] == units[prefix])
+        prefix += 1;
+    if (prefix > 0 && QChar::isHighSurrogate(units[prefix - 1]))
+        prefix -= 1;
+    size_t suffix = 0;
+    while (suffix < shorter - prefix && old_units[old_length - 1 - suffix] == units[units.size() - 1 - suffix])
+        suffix += 1;
+    if (suffix > 0 && QChar::isLowSurrogate(units[units.size() - suffix]))
+        suffix -= 1;
+
+    uint32_t start = uint32_t(prefix);
+    uint32_t removed = uint32_t(old_length - prefix - suffix);
+    std::u16string_view added = units.substr(prefix, units.size() - prefix - suffix);
+    if (removed > 0 || !added.empty()) {
+        uint32_t added_length = uint32_t(added.size());
+        uint32_t anchor = offset_after_reload(view.anchor, start, removed, added_length);
+        uint32_t caret = offset_after_reload(view.caret, start, removed, added_length);
+        for (Cursor &cursor : view.cursors) {
+            cursor.anchor = offset_after_reload(cursor.anchor, start, removed, added_length);
+            cursor.head = offset_after_reload(cursor.head, start, removed, added_length);
+        }
+
+        // A group of its own, so it never merges with the edit before it.
+        begin_undo_group(view.text, view.caret);
+        replace_text(view.text, start, removed, added);
+        end_undo_group(view.text);
+        react_to_text_change(view);
+
+        set_caret(view, caret, false);
+        view.anchor = anchor;
+        if (!view.cursors.empty())
+            publish_cursors(view);
+        caret_moved(view);
+    }
+
+    mark_view_saved(view);
 }
 
 // The folder search's matcher, on the search's thread: job.matcher is the expression the search panel compiled,
@@ -4589,6 +4651,7 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
     was_modified = false;
     draft_number = 0;
     draft_text_version = 0;
+    file_missing = false;
 
     gutter = new TextViewGutter(this);
     show_line_numbers = true;

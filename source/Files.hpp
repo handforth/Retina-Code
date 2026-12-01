@@ -18,7 +18,19 @@ struct FileFormat {
     bool bom = false;
 };
 
+// When a file was last written, in the system's clock ticks (100 ns on Windows), and its size in bytes. Together they change
+// whenever anything writes the file. A file that isn't there has size -1.
+struct FileStamp {
+    int64_t write_time = 0;
+    int64_t size = -1;
+};
+
 fs::path fs_path(std::string_view path);
+
+// One call to the file system, which doesn't open the file. A folder counts as no file.
+FileStamp read_file_stamp(const fs::path &path);
+
+bool is_same_file_stamp(FileStamp a, FileStamp b);
 
 // Reads a whole file into bytes.
 bool read_file(const fs::path &path, std::string &bytes);
