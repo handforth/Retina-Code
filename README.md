@@ -1,5 +1,5 @@
 <h1>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<img src="https://github.com/user-attachments/assets/9c477389-9086-42c9-a3b7-1515ad734e76" alt="" width="32" /><br />
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<img src="https://github.com/user-attachments/assets/9c477389-9086-42c9-a3b7-1515ad734e76" alt="" width="32" /><br />
   Retina-Code<br />
   <a href="https://github.com/sackboy19/Retina-Code/stargazers"><img src="https://img.shields.io/github/stars/sackboy19/Retina-Code?style=flat&amp;label=%E2%98%85%20Stars&amp;labelColor=24292f&amp;color=67b717" alt="GitHub stars" /></a>
   <a href="https://github.com/sackboy19/Retina-Code/releases/latest"><img src="https://img.shields.io/github/v/release/sackboy19/Retina-Code?style=flat&amp;logo=apple&amp;logoColor=white&amp;label=macOS&amp;labelColor=24292f&amp;color=67b717" alt="Latest Mac release" /></a>
