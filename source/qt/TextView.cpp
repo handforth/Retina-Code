@@ -58,7 +58,7 @@
 static const QEvent::Type SEARCH_RESULTS_EVENT = QEvent::Type(QEvent::User + 2);    // RunPane's is User + 1
 static const qreal DOCUMENT_MARGIN = 5;    // the margin the editor gave its QTextDocument
 static const int CARET_WIDTH = 1;
-static const int GUTTER_WIDTH_WITHOUT_NUMBERS = 3;    // padding left of the text when line numbers are off, in pixels
+static const int GUTTER_WIDTH_WITHOUT_NUMBERS = 5;    // padding left of the text when line numbers are off, in pixels
 static const int VIM_FLASH_MILLISECONDS = 180;    // how long a yank's flash takes to fade, as in the AppKit editor
 static const int VIM_FLASH_FRAME_MILLISECONDS = 16;
 static const int LANGUAGE_PREFIX_LENGTH = 512;    // how much of the text language detection reads
@@ -1074,10 +1074,21 @@ static void update_input_method(TextView &view)
         QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
 }
 
-// What the editor did when the caret moved: the current line and bracket outlines follow it, the completion list
-// closes unless typing is refining it, and the window hears about it.
+// The caret shows, and its blinking starts over, so it stays solid while it moves and blinks once it rests.
+static void restart_caret_blink(TextView &view)
+{
+    view.caret_on = view.focused;
+    int flash = QGuiApplication::styleHints()->cursorFlashTime();
+    if (view.focused && flash >= 2)
+        view.caret_blink.start(flash / 2, &view);
+}
+
+// What the editor did when the caret moved: the caret shows and blinks again from there, the current line and
+// bracket outlines follow it, the completion list closes unless typing is refining it, and the window hears about it.
 static void caret_moved(TextView &view)
 {
+    restart_caret_blink(view);
+
     // Screen readers hear about a moved caret, and about a selection that appeared, went, or changed, as
     // QPlainTextEdit and QWidgetTextControl told them.
     bool selected = view.caret != view.anchor, was_selected = view.reported_caret != view.reported_anchor;
@@ -1114,7 +1125,6 @@ static void set_selection(TextView &view, uint32_t anchor, uint32_t caret)
     view.anchor = anchor;
     view.caret = caret;
     view.caret_x = -1;
-    view.caret_on = view.focused;
     ensure_caret_visible(view);
     caret_moved(view);
 }
@@ -2160,7 +2170,6 @@ static void page_up_down(TextView &view, bool up, bool keep_anchor, bool moves_c
     } while (moved && (up ? line_top(view, caret_line(view)) > last_y : line_top(view, caret_line(view)) < last_y));
 
     // QWidgetTextControl::setTextCursor, keeping the remembered x, then the caret's place stays remembered.
-    view.caret_on = view.focused;
     ensure_caret_visible(view);
     caret_moved(view);
     view.page_caret_y_valid = true;
@@ -2276,7 +2285,6 @@ static void publish_cursors(TextView &view)
     }
     if (view.cursors.size() == 1)
         view.cursors.clear();
-    view.caret_on = view.focused;
     caret_moved(view);
 }
 
@@ -2621,7 +2629,7 @@ static bool handle_cursors_key(TextView &view, QKeyEvent *event)
         clear_cursors(view);
         return false;
     }
-    view.caret_on = true;
+    restart_caret_blink(view);
     return true;
 }
 
@@ -2694,7 +2702,7 @@ static void handle_key(TextView &view, QKeyEvent *event)
     }
 
     event->accept();
-    view.caret_on = true;
+    restart_caret_blink(view);
     ensure_caret_visible(view);
 }
 
@@ -4814,10 +4822,7 @@ void TextView::focusInEvent(QFocusEvent *event)
 {
     QAbstractScrollArea::focusInEvent(event);
     focused = true;
-    caret_on = true;
-    int flash = QGuiApplication::styleHints()->cursorFlashTime();
-    if (flash >= 2)
-        caret_blink.start(flash / 2, this);
+    restart_caret_blink(*this);
     viewport()->update();
 }
 
