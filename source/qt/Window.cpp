@@ -307,7 +307,7 @@ struct EditorWindow : QMainWindow {
     uint32_t counted_matches = 0;
 
     TextAppearance appearance;
-    int font_size = 15;
+    int font_size = 12;
     int wheel_zoom = 0;                      // how far the wheel turned toward the next zoom step, in eighths of a degree
     bool close_approved = false;             // Exit asked about every changed tab already
     QStringList dropped_paths;               // files dropped on the window, which open once the drop is done
