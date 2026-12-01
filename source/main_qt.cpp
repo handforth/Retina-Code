@@ -12,7 +12,9 @@
 #include "VimMulti.cpp"
 #include "Cursors.cpp"
 #include "RunText.cpp"
+#include "Files.cpp"
 #include "Run.cpp"
+#include "Search.cpp"
 
 // Qt platform layer.
 #include "qt/RunPane.cpp"

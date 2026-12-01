@@ -9,6 +9,7 @@
 #include "../Completion.hpp"
 #include "../Cursors.hpp"
 #include "../PopupColors.h"
+#include "../Search.hpp"
 #include "../TextBuffer.hpp"
 #include "../Typing.hpp"
 
@@ -59,14 +60,7 @@ struct TextAppearance {
     int contrast = 100;
 };
 
-enum class LineEnding : uint8_t { LF, CRLF, CR };
-
-// How a file was written, so saving writes it back the same way.
-struct FileFormat {
-    LineEnding newline = LineEnding::LF;
-    bool bom = false;
-};
-
+static const QEvent::Type SEARCH_RESULTS_EVENT = QEvent::Type(QEvent::User + 2);    // RunPane's is User + 1
 static const qreal DOCUMENT_MARGIN = 5;    // the margin the editor gave its QTextDocument
 static const int CARET_WIDTH = 1;
 static const int LANGUAGE_PREFIX_LENGTH = 512;    // how much of the text language detection reads
@@ -2897,6 +2891,25 @@ static void replace_all_matches(TextView &view, const QRegularExpression &expres
     react_to_text_change(view);
     set_caret(view, uint32_t(caret), false);
     caret_moved(view);
+}
+
+// The folder search's matcher, on the search's thread: job.matcher is the expression the search panel compiled,
+// which nothing changes while the job runs. Empty matches are left out.
+void find_search_matches(SearchJob &job, std::u16string_view text, uint32_t limit, std::vector<SearchRange> &found)
+{
+    const QRegularExpression &expression = *static_cast<const QRegularExpression *>(job.matcher);
+    QRegularExpressionMatchIterator matches = expression.globalMatchView(QStringView(text.data(), qsizetype(text.size())));
+    while (found.size() < limit && !job.stop && matches.hasNext()) {
+        QRegularExpressionMatch match = matches.next();
+        if (match.capturedLength() > 0)
+            found.push_back({uint32_t(match.capturedStart()), uint32_t(match.capturedEnd())});
+    }
+}
+
+// Wakes the search panel on its thread. The job calls this once until the panel looks at the results.
+void notify_search_results(SearchJob &job)
+{
+    QCoreApplication::postEvent(static_cast<QObject *>(job.frontend), new QEvent(SEARCH_RESULTS_EVENT));
 }
 
 //

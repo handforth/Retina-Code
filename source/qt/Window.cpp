@@ -31,7 +31,6 @@
 #include <QSlider>
 #include <QStandardPaths>
 #include <QStatusBar>
-#include <QStringDecoder>
 #include <QStyleHints>
 #include <QStyleOption>
 #include <QTabBar>
@@ -796,17 +795,6 @@ static TextView *tab_for_path(EditorWindow &window, const QString &path)
     return nullptr;
 }
 
-// A file's byte order mark and line endings, which saving keeps. The first line break decides the endings.
-static FileFormat file_format_of(std::string_view bytes)
-{
-    FileFormat format;
-    format.bom = bytes.starts_with(UTF8_BOM);
-    size_t first = bytes.find_first_of("\r\n");
-    if (first != bytes.npos && bytes[first] == '\r')
-        format.newline = bytes.substr(first, 2) == "\r\n" ? LineEnding::CRLF : LineEnding::CR;
-    return format;
-}
-
 // Opens a file in a new tab, or finds the tab that has it. The error says why a file can't open: it's missing,
 // unreadable, or not UTF-8 text.
 static TextView *open_file(EditorWindow &window, const QString &path, QString &error)
@@ -834,15 +822,18 @@ static TextView *open_file(EditorWindow &window, const QString &path, QString &e
         return nullptr;
     }
 
-    QStringDecoder decode(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
-    QString text = decode(bytes);
-    if (decode.hasError() || text.contains(QChar::Null)) {
+    // A UTF-8 file never has more UTF-16 units than bytes, so it decodes straight into the tab's text.
+    QString text(bytes.size(), Qt::Uninitialized);
+    size_t unit_count;
+    FileFormat format;
+    if (!decode_text_file(byte_view(bytes), reinterpret_cast<char16_t *>(text.data()), unit_count, format)) {
         error = QStringLiteral("Choose a UTF-8 text file.");
         return nullptr;
     }
+    text.truncate(qsizetype(unit_count));
 
     TextView *view = add_tab(window, info.fileName(), text, source, file_path);
-    view->file_format = file_format_of(byte_view(bytes));
+    view->file_format = format;
     return view;
 }
 

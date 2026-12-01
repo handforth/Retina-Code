@@ -2,6 +2,7 @@
 // tools, builds, and runs, and stops at the first step that fails with a line saying why.
 
 #include "Run.hpp"
+#include "Files.hpp"
 #include "LSPJson.hpp"
 #include "RunTools.hpp"
 
@@ -24,8 +25,6 @@ static const bool RUN_ON_WINDOWS = false;
 static const char PATH_LIST_SEPARATOR = ':';
 #endif
 
-namespace fs = std::filesystem;
-
 static const size_t CAPTURE_LIMIT = 8 * 1024 * 1024;    // the most a CHILD_CAPTURE child's output keeps
 static const size_t JSON_LINE_LIMIT = 2 * 1024 * 1024;  // the longest JSON record from cargo or rustc
 static const size_t PARTIAL_LINE_LIMIT = 16 * 1024;     // a line without its end this long shows anyway
@@ -33,11 +32,6 @@ static const size_t PARTIAL_LINE_LIMIT = 16 * 1024;     // a line without its en
 //
 // Files. Paths are UTF-8 everywhere in the job.
 //
-
-static fs::path fs_path(std::string_view path)
-{
-    return fs::path(std::u8string_view(reinterpret_cast<const char8_t *>(path.data()), path.size()));
-}
 
 static std::string utf8_path(const fs::path &path)
 {
@@ -1279,21 +1273,6 @@ static bool is_folder(std::string_view path)
     return !path.empty() && fs::is_directory(fs_path(path), error);
 }
 
-static bool read_file(std::string_view path, std::string &bytes)
-{
-    std::ifstream file(fs_path(path), std::ios::binary);
-    if (!file)
-        return false;
-    file.seekg(0, std::ios::end);
-    std::streamoff size = file.tellg();
-    file.seekg(0, std::ios::beg);
-    if (size < 0)
-        return false;
-    bytes.resize(size_t(size));
-    file.read(bytes.data(), size);
-    return bool(file);
-}
-
 static void utf16_of(std::string_view text, std::u16string &units)
 {
     units.clear();
@@ -1341,7 +1320,7 @@ static Language translation_unit(std::string_view path)
 static bool defines_main(const std::string &path, Language language)
 {
     std::string bytes;
-    if (!read_file(path, bytes) || bytes.find("main") == std::string::npos)
+    if (!read_file(fs_path(path), bytes) || bytes.find("main") == std::string::npos)
         return false;
 
     enum Stage { NAME, OPEN, PARAMETERS, BODY };
