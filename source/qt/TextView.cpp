@@ -58,6 +58,7 @@
 static const QEvent::Type SEARCH_RESULTS_EVENT = QEvent::Type(QEvent::User + 2);    // RunPane's is User + 1
 static const qreal DOCUMENT_MARGIN = 5;    // the margin the editor gave its QTextDocument
 static const int CARET_WIDTH = 1;
+static const int GUTTER_WIDTH_WITHOUT_NUMBERS = 3;    // padding left of the text when line numbers are off, in pixels
 static const int VIM_FLASH_MILLISECONDS = 180;    // how long a yank's flash takes to fade, as in the AppKit editor
 static const int VIM_FLASH_FRAME_MILLISECONDS = 16;
 static const int LANGUAGE_PREFIX_LENGTH = 512;    // how much of the text language detection reads
@@ -76,25 +77,6 @@ static QColor qt_color(Col32 color)
 static double color_luminance(Col32 color)
 {
     return 0.2126 * ColorRed(color) + 0.7152 * ColorGreen(color) + 0.0722 * ColorBlue(color);
-}
-
-// A theme color with the appearance sliders applied: contrast against the paper, then brightness, then saturation.
-static QColor adjust_ink(Col32 ink, Col32 paper, const TextAppearance &appearance)
-{
-    if (appearance.saturation == 100 && appearance.brightness == 100 && appearance.contrast == 100)
-        return qt_color(ink);
-
-    double gray = color_luminance(ink);
-    double background = color_luminance(paper);
-    double brightness = appearance.brightness / 100.0;
-    double saturation = appearance.saturation / 100.0;
-    double adjusted_gray = (background + (gray - background) * (appearance.contrast / 100.0)) * brightness;
-
-    int channels[3] = {ColorRed(ink), ColorGreen(ink), ColorBlue(ink)};
-    for (int &channel : channels)
-        channel = qBound(0, qRound(adjusted_gray + (channel - gray) * saturation * brightness), 255);
-
-    return QColor(channels[0], channels[1], channels[2], ColorAlpha(ink));
 }
 
 // A copy of the units. QString::fromUtf16 would drop a U+FEFF at the start as a byte order mark.
@@ -277,7 +259,7 @@ public:
     bool was_modified;
 
     TextViewGutter *gutter;
-    bool show_line_numbers;       // the gutter shows them; without them there's no gutter
+    bool show_line_numbers;       // the gutter shows them; without them it's only a little padding
 
     // Scratch for lexing and laying out lines.
     std::vector<Token> tokens;
@@ -378,6 +360,29 @@ static bool composing_on(const TextView &view, uint32_t line)
 // Syntax colors.
 //
 
+// A theme color as the editor draws it, with the appearance sliders applied: contrast against the paper, then
+// brightness, then saturation. Every color the editor draws goes through here, background and gutter as much as text,
+// as the AppKit editor filters every pixel it draws. The filter is linear, so filtering each color before drawing
+// gives what filtering the drawn pixels would.
+static QColor editor_color(const TextView &view, Col32 color)
+{
+    const TextAppearance &appearance = view.appearance;
+    if (appearance.saturation == 100 && appearance.brightness == 100 && appearance.contrast == 100)
+        return qt_color(color);
+
+    double gray = color_luminance(color);
+    double background = color_luminance(view.theme->paper);
+    double brightness = appearance.brightness / 100.0;
+    double saturation = appearance.saturation / 100.0;
+    double adjusted_gray = (background + (gray - background) * (appearance.contrast / 100.0)) * brightness;
+
+    int channels[3] = {ColorRed(color), ColorGreen(color), ColorBlue(color)};
+    for (int &channel : channels)
+        channel = qBound(0, qRound(adjusted_gray + (channel - gray) * saturation * brightness), 255);
+
+    return QColor(channels[0], channels[1], channels[2], ColorAlpha(color));
+}
+
 // The formats QSyntaxHighlighter gave each kind of token, with the theme's colors and the appearance applied. Plain
 // text has no colors, only the typing role on its strings and comments.
 static void build_formats(TextView &view)
@@ -388,7 +393,7 @@ static void build_formats(TextView &view)
     for (size_t ink = 0; ink < size_t(Ink::Count); ++ink) {
         QTextCharFormat &format = view.code_formats[ink];
         format = QTextCharFormat();
-        format.setForeground(adjust_ink(theme.ink[ink], theme.paper, view.appearance));
+        format.setForeground(editor_color(view, theme.ink[ink]));
 
         // Comments and types always say whether they are italic, even when not, so they never equal another kind of
         // token in the same color. Adjacent equal formats merge into one range, and QTextLayout shapes each range on
@@ -1716,8 +1721,8 @@ static QRectF bracket_rect(TextView &view, size_t at)
 static void paint_bracket_match(TextView &view, QPainter &painter, const QRegion &dirty)
 {
     const Theme &theme = *view.theme;
-    QColor color = qt_color(theme.dark || theme.blockCaretText ? theme.accents.bracketMatch :
-                            theme.caret.value_or(theme.ink[size_t(Ink::Text)]));
+    QColor color = editor_color(view, theme.dark || theme.blockCaretText ? theme.accents.bracketMatch :
+                                      theme.caret.value_or(theme.ink[size_t(Ink::Text)]));
     color.setAlphaF(theme.dark ? 0.48f : 0.38f);
 
     painter.setOpacity(1);
@@ -3809,14 +3814,14 @@ static QList<QTextLayout::FormatRange> line_selections(TextView &view, uint32_t 
 
     if (line == caret_line(view)) {
         QTextLayout::FormatRange current = {0, current_length, QTextCharFormat()};
-        current.format.setBackground(qt_color(view.theme->line));
+        current.format.setBackground(editor_color(view, view.theme->line));
         current.format.setProperty(QTextFormat::FullWidthSelection, true);
         selections.append(current);
     }
 
     // Search matches: the selection's color, halfway to the background, under the selection itself.
     QTextCharFormat matched;
-    matched.setBackground(qt_color(BlendColor(view.theme->paper, view.theme->selection, 50)));
+    matched.setBackground(editor_color(view, BlendColor(view.theme->paper, view.theme->selection, 50)));
     for (Vim::Range range : matches) {
         int first = int(range.first) - int(start), last = int(range.last) - int(start);
         if (first < length && last > 0)
@@ -3852,7 +3857,7 @@ static QList<QTextLayout::FormatRange> line_selections(TextView &view, uint32_t 
     // A yank's flash fades out over the yanked text, or over whole rows when it was lines.
     if (!view.vim_flash_ranges.empty()) {
         qreal remaining = qMax(qreal(0), 1 - view.vim_flash_clock.elapsed() / qreal(VIM_FLASH_MILLISECONDS));
-        QColor color = qt_color(view.theme->accents.vimFlash);
+        QColor color = editor_color(view, view.theme->accents.vimFlash);
         color.setAlphaF(float(remaining * remaining * 0.84));
         QTextCharFormat flash;
         flash.setBackground(color);
@@ -4025,10 +4030,16 @@ void TextViewGutter::paintEvent(QPaintEvent *event)
     TextView &view = *static_cast<TextView *>(parentWidget());
     QRect dirty = event->rect();
     QPainter painter(this);
-    painter.fillRect(dirty, qt_color(view.theme->gutter));
-    painter.setPen(qt_color(view.theme->rule));
-    painter.drawLine(width() - 1, dirty.top(), width() - 1, dirty.bottom());
-    painter.setFont(view.code_font);
+
+    // Without line numbers the gutter is only padding, drawn like the text area beside it.
+    bool numbers = view.show_line_numbers;
+    int row_width = numbers ? width() - 1 : width();
+    painter.fillRect(dirty, editor_color(view, numbers ? view.theme->gutter : view.theme->paper));
+    if (numbers) {
+        painter.setPen(editor_color(view, view.theme->rule));
+        painter.drawLine(width() - 1, dirty.top(), width() - 1, dirty.bottom());
+        painter.setFont(view.code_font);
+    }
 
     // Each line's number sits beside its text, from the top line down.
     uint32_t active = caret_line(view);
@@ -4036,11 +4047,13 @@ void TextViewGutter::paintEvent(QPaintEvent *event)
     for (uint32_t line = view.top_line; line < line_count(view) && top <= dirty.bottom(); ++line) {
         int height = line_block_height(view, line);
         if (top + height >= dirty.top()) {
-            QRectF row(0, top, width() - 1, height);
+            QRectF row(0, top, row_width, height);
             if (line == active)
-                painter.fillRect(row, qt_color(view.theme->line));
-            painter.setPen(qt_color(line == active ? view.theme->activeNumber : view.theme->lineNumber));
-            painter.drawText(row.adjusted(0, 0, -8, 0), Qt::AlignRight | Qt::AlignVCenter, QString::number(line + 1));
+                painter.fillRect(row, editor_color(view, view.theme->line));
+            if (numbers) {
+                painter.setPen(editor_color(view, line == active ? view.theme->activeNumber : view.theme->lineNumber));
+                painter.drawText(row.adjusted(0, 0, -8, 0), Qt::AlignRight | Qt::AlignVCenter, QString::number(line + 1));
+            }
         }
         top += height;
     }
@@ -4058,7 +4071,7 @@ static void place_gutter(TextView &view)
 
 static void update_gutter_width(TextView &view)
 {
-    int width = 0;
+    int width = GUTTER_WIDTH_WITHOUT_NUMBERS;
     if (view.show_line_numbers) {
         int digits = qMax(3, int(QString::number(line_count(view)).size()));
         width = 16 + digits * view.fontMetrics().horizontalAdvance(u'9');
@@ -4074,18 +4087,18 @@ static void set_line_numbers_shown(TextView &view, bool show)
         return;
 
     view.show_line_numbers = show;
-    view.gutter->setVisible(show);
     update_gutter_width(view);
+    view.gutter->update();
 }
 
 static void apply_colors(TextView &view)
 {
     QPalette colors = view.palette();
-    colors.setColor(QPalette::Base, qt_color(view.theme->paper));
+    colors.setColor(QPalette::Base, editor_color(view, view.theme->paper));
     Col32 text = view.theme->ink[size_t(Ink::Text)];
-    colors.setColor(QPalette::Text, adjust_ink(text, view.theme->paper, view.appearance));
-    colors.setColor(QPalette::Highlight, qt_color(view.theme->selection));
-    colors.setColor(QPalette::HighlightedText, adjust_ink(text, view.theme->selection, view.appearance));
+    colors.setColor(QPalette::Text, editor_color(view, text));
+    colors.setColor(QPalette::Highlight, editor_color(view, view.theme->selection));
+    colors.setColor(QPalette::HighlightedText, editor_color(view, text));
     view.setPalette(colors);
     view.gutter->update();
 }
