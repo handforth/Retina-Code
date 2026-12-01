@@ -3962,7 +3962,8 @@ static void paint_text(TextView &view, QPaintEvent *event)
     painter.setPen(view.palette().text().color());
 
     int caret_position = painted_caret_position(view);
-    bool block_caret = view.overwrite || (view.vim_on && !Vim::IsInsert(view.vim.mode));
+    bool vim_block_caret = view.vim_on && !Vim::IsInsert(view.vim.mode);
+    bool block_caret = view.overwrite || vim_block_caret;
     std::vector<Vim::Range> vim_selected, matches;
     find_visible_highlights(view, vim_selected, matches);
     for (uint32_t line = view.top_line; line < line_count(view); ++line) {
@@ -3984,7 +3985,13 @@ static void paint_text(TextView &view, QPaintEvent *event)
             bool caret_as_block = draw_caret && block_caret && caret_position != end;
             layout.draw(&painter, offset, line_selections(view, line, caret_as_block, vim_selected, matches), dirty);
 
-            if ((draw_caret && !caret_as_block) || (caret_position < -1 && composing_on(view, line))) {
+            if (draw_caret && vim_block_caret && caret_position == end) {
+                // Vim's block at a line's end, or on a blank line, has no character to cover, so it's a space wide.
+                QTextLine text_line = layout.lineForTextPosition(end - start);
+                qreal space_width = QFontMetricsF(view.code_font).horizontalAdvance(u' ');
+                QRectF block(offset.x() + text_line.cursorToX(end - start), offset.y() + text_line.y(), space_width, text_line.height());
+                painter.fillRect(block, view.palette().text());
+            } else if ((draw_caret && !caret_as_block) || (caret_position < -1 && composing_on(view, line))) {
                 int at = caret_position < -1 ? layout.preeditAreaPosition() - (caret_position + 2) : caret_position - start;
                 layout.drawCursor(&painter, offset, at, CARET_WIDTH);
             }
