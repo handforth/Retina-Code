@@ -27,7 +27,6 @@
 #include <QProxyStyle>
 #include <QPushButton>
 #include <QSaveFile>
-#include <QSettings>
 #include <QSlider>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -246,21 +245,21 @@ impl Entry {
 
 static const char UTF8_BOM[] = "\xef\xbb\xbf";
 static const int THEME_COUNT = int(sizeof themes / sizeof themes[0]);
+static const int MINIMUM_FONT_SIZE = 9, MAXIMUM_FONT_SIZE = 36;    // in pixels
 
 // The text appearance panel's sliders, in percent, and the settings that keep them.
 struct AppearanceControl {
     const char *label;
-    const char *key;
     int TextAppearance::*value;
     int minimum, maximum;
 };
 
 static const int APPEARANCE_CONTROL_COUNT = 4;
 static const AppearanceControl APPEARANCE_CONTROLS[APPEARANCE_CONTROL_COUNT] = {
-    {"Stroke weight", "stroke", &TextAppearance::stroke, 0, 100},
-    {"Saturation", "saturation", &TextAppearance::saturation, 0, 160},
-    {"Brightness", "brightness", &TextAppearance::brightness, 65, 135},
-    {"Contrast", "contrast", &TextAppearance::contrast, 65, 135},
+    {"Stroke weight", &TextAppearance::stroke, 0, 100},
+    {"Saturation", &TextAppearance::saturation, 0, 160},
+    {"Brightness", &TextAppearance::brightness, 65, 135},
+    {"Contrast", &TextAppearance::contrast, 65, 135},
 };
 
 // What the menu items do. Each item carries its command as its data.
@@ -273,13 +272,14 @@ enum Command {
     COMMAND_CURSOR_ABOVE, COMMAND_CURSOR_BELOW, COMMAND_CURSORS_TO_LINE_ENDS, COMMAND_NEXT_OCCURRENCE, COMMAND_ALL_OCCURRENCES,
     COMMAND_UNDO_CURSORS,
     COMMAND_ZOOM_IN, COMMAND_ZOOM_OUT, COMMAND_RESET_ZOOM, COMMAND_THEME, COMMAND_TEXT_APPEARANCE, COMMAND_OUTPUT,
-    COMMAND_VIM_MODE,
+    COMMAND_LINE_NUMBERS, COMMAND_VIM_MODE,
 };
 
-// The theme every window shows, and whether its tabs are in Vim mode. A window's hidden tabs take them up when they're
-// next shown.
+// The settings every window shows, and the file that keeps them. current_theme is the theme the settings name. A
+// window's hidden tabs take the settings up when they're next shown.
+static EditorSettings editor_settings;
 static const Theme *current_theme;
-static bool vim_mode;
+static fs::path settings_path;
 
 struct EditorWindow : QMainWindow {
     QTabWidget *tabs = nullptr;
@@ -288,6 +288,7 @@ struct EditorWindow : QMainWindow {
     QLabel *encoding_label = nullptr;
     QLabel *memory_label = nullptr;          // on Windows only
     int memory_timer = 0;
+    QAction *line_numbers_action = nullptr;
     QAction *vim_mode_action = nullptr;
 
     // The find bar, made the first time it opens, and the search it runs on the current tab. The match count is kept
@@ -306,8 +307,6 @@ struct EditorWindow : QMainWindow {
     uint32_t counted_version = 0;
     uint32_t counted_matches = 0;
 
-    TextAppearance appearance;
-    int font_size = 12;
     int wheel_zoom = 0;                      // how far the wheel turned toward the next zoom step, in eighths of a degree
     bool close_approved = false;             // Exit asked about every changed tab already
     QStringList dropped_paths;               // files dropped on the window, which open once the drop is done
@@ -316,8 +315,7 @@ struct EditorWindow : QMainWindow {
     QDialog *appearance_panel = nullptr;
     QSlider *appearance_sliders[APPEARANCE_CONTROL_COUNT] = {};
     QLabel *appearance_numbers[APPEARANCE_CONTROL_COUNT] = {};
-    bool appearance_changed[APPEARANCE_CONTROL_COUNT] = {};    // since the settings last got them
-    int appearance_timer = 0;                // shows the appearance a moment after a slider moves
+    int appearance_timer = 0;                // shows and saves the appearance a moment after a slider moves
 
     // The run pane, made for the first run, and the tab that run came from until the tab closes.
     RunPane *run_pane = nullptr;
@@ -338,7 +336,7 @@ struct EditorWindow : QMainWindow {
     void language_chosen(int row);
     void appearance_slider_moved();
     void appearance_reset();
-    void save_appearance();
+    void show_appearance_changes();
     void open_dropped_files();
     void run_vim_action();
     void find_query_changed();
@@ -405,7 +403,7 @@ static void update_position(EditorWindow &window)
 static void update_status(EditorWindow &window)
 {
     update_position(window);
-    window.encoding_label->setText(active_view(window) ? QStringLiteral("UTF-8  ·  %1 px").arg(window.font_size) : QString());
+    window.encoding_label->setText(active_view(window) ? QStringLiteral("UTF-8  ·  %1 px").arg(editor_settings.font_size) : QString());
 }
 
 // The picker shows the tab's language mode. While the tab detects its language, the first row, Auto Detect, names the
@@ -658,20 +656,23 @@ static void replace_match(EditorWindow &window)
 }
 
 // The window shows the current tab in its title, the language picker, and the status bar. The tab takes up the
-// theme and appearance, which may have changed while it was hidden, and the find bar's search.
+// settings, which may have changed while it was hidden, and the find bar's search.
 static void show_active_tab(EditorWindow &window)
 {
     TextView *view = active_view(window);
     if (view) {
-        apply_appearance(*view, *current_theme, window.appearance);
-        set_vim_mode(*view, vim_mode);
+        apply_appearance(*view, *current_theme, editor_settings.text_appearance);
+        apply_font_size(*view, editor_settings.font_size);
+        set_line_numbers_shown(*view, editor_settings.show_line_numbers);
+        set_vim_mode(*view, editor_settings.vim_mode);
     }
     if (window.find_bar) {
         window.counted_view = nullptr;
         show_find_matches(window);
         place_find_bar(window);
     }
-    window.vim_mode_action->setChecked(vim_mode);
+    window.line_numbers_action->setChecked(editor_settings.show_line_numbers);
+    window.vim_mode_action->setChecked(editor_settings.vim_mode);
     window.setWindowTitle(view ? view->name + QStringLiteral(" — Retina Code") : QStringLiteral("Retina Code"));
     update_language_picker(window);
     update_status(window);
@@ -697,7 +698,7 @@ static void view_changed(void *context, TextView &view, uint32_t changes)
 static TextView *add_tab(EditorWindow &window, const QString &name, const QString &text, const QString &source_path,
                          const QString &file_path)
 {
-    TextView *view = new TextView(name, text, source_path, *current_theme, window.font_size, window.appearance);
+    TextView *view = new TextView(name, text, source_path, *current_theme, editor_settings.font_size, editor_settings.text_appearance);
     view->file_path = file_path;
     view->notify = view_changed;
     view->notify_context = &window;
@@ -736,16 +737,31 @@ static void load_samples(EditorWindow &window)
     select_tab(window, first);
 }
 
-static void zoom(EditorWindow &window, int size)
+// Every window shows the settings as they are now.
+static void show_settings_in_every_window()
 {
-    size = std::clamp(size, 9, 36);
-    if (size == window.font_size)
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
+        if (window)
+            show_active_tab(*window);
+    }
+}
+
+static void save_settings()
+{
+    editor_settings.theme_name = current_theme->name;
+    write_settings(settings_path, editor_settings);
+}
+
+static void zoom(int size)
+{
+    size = std::clamp(size, MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
+    if (size == editor_settings.font_size)
         return;
 
-    window.font_size = size;
-    for (int index = 0; index < window.tabs->count(); ++index)
-        apply_font_size(*static_cast<TextView *>(window.tabs->widget(index)), size);
-    update_status(window);
+    editor_settings.font_size = size;
+    show_settings_in_every_window();
+    save_settings();
 }
 
 // A warning in plain text, so file names show as they are.
@@ -1013,11 +1029,7 @@ static void set_theme(const Theme &theme)
         return;
 
     current_theme = &theme;
-    for (QWidget *widget : QApplication::topLevelWidgets()) {
-        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
-        if (window && active_view(*window))
-            apply_appearance(*active_view(*window), theme, window->appearance);
-    }
+    show_settings_in_every_window();
 }
 
 // The theme picker: a filter field over the list of themes. The windows show each theme as it becomes the current
@@ -1105,14 +1117,11 @@ static void show_theme_picker(EditorWindow &window)
         return;
     }
 
-    if (current_theme != original) {
-        QSettings settings(QStringLiteral("Retina Code"), QStringLiteral("Qt Prototype"));
-        settings.setValue(QStringLiteral("EditorTheme"), QString::fromLatin1(current_theme->name));
-    }
+    if (current_theme != original)
+        save_settings();
 }
 
-// The text appearance panel: a slider for each control, then Reset and Close. It's made once, and the settings get
-// its values when it closes and when the window does.
+// The text appearance panel: a slider for each control, then Reset and Close. It's made once.
 static void show_text_appearance(EditorWindow &window)
 {
     if (!window.appearance_panel) {
@@ -1128,11 +1137,10 @@ static void show_text_appearance(EditorWindow &window)
             slider->setRange(control.minimum, control.maximum);
             slider->setPageStep(5);
             slider->setMinimumWidth(200);
-            slider->setValue(window.appearance.*control.value);
             slider->setAccessibleName(QString::fromLatin1(control.label));
             QObject::connect(slider, &QSlider::valueChanged, &window, &EditorWindow::appearance_slider_moved);
 
-            QLabel *number = new QLabel(QString::number(slider->value()) + u'%', panel);
+            QLabel *number = new QLabel(panel);
             number->setMinimumWidth(number->fontMetrics().horizontalAdvance(QStringLiteral("160%")) + 4);
             number->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
             QHBoxLayout *row = new QHBoxLayout;
@@ -1148,11 +1156,21 @@ static void show_text_appearance(EditorWindow &window)
         layout->addWidget(buttons);
         QObject::connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &window, &EditorWindow::appearance_reset);
         QObject::connect(buttons, &QDialogButtonBox::rejected, panel, &QDialog::reject);
-        QObject::connect(panel, &QDialog::finished, &window, &EditorWindow::save_appearance);
+        QObject::connect(panel, &QDialog::finished, &window, &EditorWindow::show_appearance_changes);
 
         panel->adjustSize();
         panel->move(window.mapToGlobal(QPoint(window.width() - panel->width() - 30, 86)));
         window.appearance_panel = panel;
+    }
+
+    // The sliders start from the settings, which another window's panel may have changed since this one closed.
+    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
+        int value = editor_settings.text_appearance.*APPEARANCE_CONTROLS[index].value;
+        QSlider *slider = window.appearance_sliders[index];
+        slider->blockSignals(true);
+        slider->setValue(value);
+        slider->blockSignals(false);
+        window.appearance_numbers[index]->setText(QString::number(value) + u'%');
     }
 
     window.appearance_panel->show();
@@ -1300,26 +1318,25 @@ static QAction *add_command(QMenu *menu, const char *label, Command command, QKe
     return action;
 }
 
-// A window with no tabs yet. It has the opener's text appearance and zoom, or when nothing opened it, the saved
-// theme and appearance.
-static EditorWindow *create_window(const EditorWindow *opener)
+// Reads settings_path, before the first window. Values outside what the menus and sliders allow are brought inside.
+static void load_editor_settings()
+{
+    editor_settings = EditorSettings();
+    read_settings(settings_path, editor_settings);
+
+    current_theme = &find_theme(editor_settings.theme_name);
+    editor_settings.font_size = std::clamp(editor_settings.font_size, MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
+    for (const AppearanceControl &control : APPEARANCE_CONTROLS) {
+        int &value = editor_settings.text_appearance.*control.value;
+        value = std::clamp(value, control.minimum, control.maximum);
+    }
+}
+
+// A window with no tabs yet.
+static EditorWindow *create_window()
 {
     EditorWindow *window = new EditorWindow;
     window->setAttribute(Qt::WA_DeleteOnClose);
-    if (opener) {
-        window->appearance = opener->appearance;
-        window->font_size = opener->font_size;
-    } else {
-        QSettings settings(QStringLiteral("Retina Code"), QStringLiteral("Qt Prototype"));
-        current_theme = &find_theme(byte_view(settings.value(QStringLiteral("EditorTheme")).toByteArray()));
-        vim_mode = settings.value(QStringLiteral("VimMode"), false).toBool();
-        settings.beginGroup(QStringLiteral("TextAppearance"));
-        for (const AppearanceControl &control : APPEARANCE_CONTROLS) {
-            int &value = window->appearance.*control.value;
-            value = std::clamp(settings.value(QString::fromLatin1(control.key), value).toInt(), control.minimum, control.maximum);
-        }
-    }
-
     window->resize(1040, 720);
     window->setMinimumSize(510, 340);
     window->setWindowTitle(QStringLiteral("Retina Code"));
@@ -1419,6 +1436,8 @@ static EditorWindow *create_window(const EditorWindow *opener)
     add_command(view_menu, "&Text Appearance…", COMMAND_TEXT_APPEARANCE, none, QKeySequence::UnknownKey);
     add_command(view_menu, "&Output", COMMAND_OUTPUT, none, QKeySequence::UnknownKey);
     view_menu->addSeparator();
+    window->line_numbers_action = add_command(view_menu, "Show &Line Numbers", COMMAND_LINE_NUMBERS, none, QKeySequence::UnknownKey);
+    window->line_numbers_action->setCheckable(true);
     window->vim_mode_action = add_command(view_menu, "&Vim Mode", COMMAND_VIM_MODE, none, QKeySequence::UnknownKey);
     window->vim_mode_action->setCheckable(true);
 
@@ -1438,9 +1457,9 @@ static EditorWindow *create_window(const EditorWindow *opener)
     return window;
 }
 
-static void new_window(EditorWindow &opener)
+static void new_window()
 {
-    EditorWindow *window = create_window(&opener);
+    EditorWindow *window = create_window();
     new_tab(*window);
     window->show();
     window->raise();
@@ -1472,7 +1491,7 @@ void EditorWindow::command_chosen(QAction *action)
     TextView *view = active_view(*this);
     switch (action->data().toInt()) {
         case COMMAND_NEW_TAB: new_tab(*this); break;
-        case COMMAND_NEW_WINDOW: new_window(*this); break;
+        case COMMAND_NEW_WINDOW: new_window(); break;
         case COMMAND_OPEN: open_files(*this, QFileDialog::getOpenFileNames(this, QStringLiteral("Open Source Files"))); break;
         case COMMAND_SAVE: save_tab(*this, view, false); break;
         case COMMAND_SAVE_AS: save_tab(*this, view, true); break;
@@ -1542,22 +1561,24 @@ void EditorWindow::command_chosen(QAction *action)
             }
             break;
 
-        case COMMAND_ZOOM_IN: zoom(*this, font_size + 1); break;
-        case COMMAND_ZOOM_OUT: zoom(*this, font_size - 1); break;
-        case COMMAND_RESET_ZOOM: zoom(*this, 15); break;
+        case COMMAND_ZOOM_IN: zoom(editor_settings.font_size + 1); break;
+        case COMMAND_ZOOM_OUT: zoom(editor_settings.font_size - 1); break;
+        case COMMAND_RESET_ZOOM: zoom(EditorSettings().font_size); break;
         case COMMAND_THEME: show_theme_picker(*this); break;
         case COMMAND_TEXT_APPEARANCE: show_text_appearance(*this); break;
         case COMMAND_OUTPUT: show_output(*this); break;
 
-        // Vim mode is on for every tab or none, and every window shows it now.
+        // Line numbers and Vim mode are on for every tab or none.
+        case COMMAND_LINE_NUMBERS:
+            editor_settings.show_line_numbers = action->isChecked();
+            show_settings_in_every_window();
+            save_settings();
+            break;
+
         case COMMAND_VIM_MODE:
-            vim_mode = action->isChecked();
-            QSettings(QStringLiteral("Retina Code"), QStringLiteral("Qt Prototype")).setValue(QStringLiteral("VimMode"), vim_mode);
-            for (QWidget *widget : QApplication::topLevelWidgets()) {
-                EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
-                if (window)
-                    show_active_tab(*window);
-            }
+            editor_settings.vim_mode = action->isChecked();
+            show_settings_in_every_window();
+            save_settings();
             break;
     }
 }
@@ -1583,18 +1604,17 @@ void EditorWindow::language_chosen(int row)
     view->setFocus();
 }
 
-// A slider moved: the appearance takes every slider's value, and the tab shows it a moment later, so dragging doesn't
-// restyle the text at every step.
+// A slider moved: the appearance takes every slider's value, and the windows show it a moment later, so dragging
+// doesn't restyle the text at every step.
 void EditorWindow::appearance_slider_moved()
 {
     for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
         int value = appearance_sliders[index]->value();
-        int &kept = appearance.*APPEARANCE_CONTROLS[index].value;
+        int &kept = editor_settings.text_appearance.*APPEARANCE_CONTROLS[index].value;
         if (value == kept)
             continue;
 
         kept = value;
-        appearance_changed[index] = true;
         appearance_numbers[index]->setText(QString::number(value) + u'%');
     }
 
@@ -1609,31 +1629,23 @@ void EditorWindow::appearance_reset()
         appearance_sliders[index]->setValue(defaults.*APPEARANCE_CONTROLS[index].value);
 }
 
-// Saves only the controls this window changed, so it keeps what another window saved for the others.
-void EditorWindow::save_appearance()
+// The appearance the sliders set, when they've moved since it was last shown: every window shows it, and it's saved.
+// The timer calls this, and so do closing the panel and the window, which may come before the timer.
+void EditorWindow::show_appearance_changes()
 {
-    bool changed = false;
-    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index)
-        changed = changed || appearance_changed[index];
-    if (!changed)
+    if (!appearance_timer)
         return;
 
-    QSettings settings(QStringLiteral("Retina Code"), QStringLiteral("Qt Prototype"));
-    settings.beginGroup(QStringLiteral("TextAppearance"));
-    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
-        if (appearance_changed[index])
-            settings.setValue(QString::fromLatin1(APPEARANCE_CONTROLS[index].key), appearance.*APPEARANCE_CONTROLS[index].value);
-        appearance_changed[index] = false;
-    }
+    killTimer(appearance_timer);
+    appearance_timer = 0;
+    show_settings_in_every_window();
+    save_settings();
 }
 
 void EditorWindow::timerEvent(QTimerEvent *event)
 {
     if (event->timerId() == appearance_timer) {
-        killTimer(appearance_timer);
-        appearance_timer = 0;
-        if (active_view(*this))
-            apply_appearance(*active_view(*this), *current_theme, appearance);
+        show_appearance_changes();
         return;
     }
 
@@ -1686,7 +1698,7 @@ bool EditorWindow::eventFilter(QObject *object, QEvent *event)
     int steps = wheel_zoom / 120;
     wheel_zoom %= 120;
     if (steps != 0)
-        zoom(*this, font_size + steps);
+        zoom(editor_settings.font_size + steps);
     wheel->accept();
     return true;
 }
@@ -1699,7 +1711,7 @@ void EditorWindow::closeEvent(QCloseEvent *event)
         return;
     }
 
-    save_appearance();
+    show_appearance_changes();
     if (run_pane)
         shut_down_run(*run_pane);
     event->accept();

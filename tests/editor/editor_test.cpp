@@ -45,7 +45,6 @@
 #include <QRegularExpression>
 #include <QScreen>
 #include <QScrollBar>
-#include <QSettings>
 #include <QSlider>
 #include <QStatusBar>
 #include <QStyleHints>
@@ -90,6 +89,9 @@ static QWidget *adapter_create_editor(const QString &name, const QString &text, 
 
 // A whole editor window with these files open in tabs, using the theme as the saved default.
 static QWidget *adapter_create_window(const QStringList &paths, int theme);
+
+// Prints, through window_print, each setting the window saved.
+static void adapter_record_settings();
 
 // Stops anything in the window that changes over time, like the memory readout.
 static void adapter_freeze_window(QWidget *window);
@@ -1802,15 +1804,6 @@ static void record_file(const char *name)
     window_print(QStringLiteral("file %1, %2 bytes: %3").arg(QString::fromUtf8(name)).arg(bytes.size()).arg(shown));
 }
 
-static void record_settings()
-{
-    QSettings settings(QStringLiteral("Retina Code"), QStringLiteral("Qt Prototype"));
-    QStringList keys = settings.allKeys();
-    keys.sort();
-    for (const QString &key : keys)
-        window_print(QStringLiteral("setting %1 = %2").arg(key, settings.value(key).toString()));
-}
-
 static int count_windows()
 {
     int count = 0;
@@ -2273,13 +2266,13 @@ static int run_window(const char *output_path)
     dialog_answers << QStringLiteral("sol 1 ok");
     trigger(window, "Editor &Theme…");
     record_window(window, "pick a theme");
-    record_settings();
+    adapter_record_settings();
     dialog_answers << QStringLiteral("dark 2 cancel");
     trigger(window, "Editor &Theme…");
     dialog_answers << QStringLiteral("zzz 0 cancel");
     trigger(window, "Editor &Theme…");
     record_window(window, "cancel the theme picker");
-    record_settings();
+    adapter_record_settings();
 
     // Text appearance: sliders, Reset, and the settings saved when the panel closes.
     trigger(window, "&Text Appearance…");
@@ -2302,7 +2295,7 @@ static int run_window(const char *output_path)
     sliders[1]->setValue(130);
     appearance->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Close)->click();
     record_window(window, "text appearance");
-    record_settings();
+    adapter_record_settings();
 
     // A second window, closed again.
     trigger(window, "New &Window");
@@ -2413,7 +2406,7 @@ static int run_window(const char *output_path)
     trigger(window, "E&xit");
     process_events();
     window_print(QStringLiteral("after exit: %1 windows, %2 answers left").arg(count_windows()).arg(dialog_answers.size()));
-    record_settings();
+    adapter_record_settings();
 
     answers.stop();
     end_scratch_registry();

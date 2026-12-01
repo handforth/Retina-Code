@@ -10,6 +10,7 @@
 #include "../Cursors.hpp"
 #include "../PopupColors.h"
 #include "../Search.hpp"
+#include "../Settings.hpp"
 #include "../TextBuffer.hpp"
 #include "../Typing.hpp"
 
@@ -53,13 +54,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <utility>
-
-struct TextAppearance {
-    int stroke = 0;
-    int saturation = 100;
-    int brightness = 100;
-    int contrast = 100;
-};
 
 static const QEvent::Type SEARCH_RESULTS_EVENT = QEvent::Type(QEvent::User + 2);    // RunPane's is User + 1
 static const qreal DOCUMENT_MARGIN = 5;    // the margin the editor gave its QTextDocument
@@ -283,6 +277,7 @@ public:
     bool was_modified;
 
     TextViewGutter *gutter;
+    bool show_line_numbers;       // the gutter shows them; without them there's no gutter
 
     // Scratch for lexing and laying out lines.
     std::vector<Token> tokens;
@@ -4063,11 +4058,24 @@ static void place_gutter(TextView &view)
 
 static void update_gutter_width(TextView &view)
 {
-    int digits = qMax(3, int(QString::number(line_count(view)).size()));
-    int width = 16 + digits * view.fontMetrics().horizontalAdvance(u'9');
+    int width = 0;
+    if (view.show_line_numbers) {
+        int digits = qMax(3, int(QString::number(line_count(view)).size()));
+        width = 16 + digits * view.fontMetrics().horizontalAdvance(u'9');
+    }
     if (view.viewportMargins().left() != width)
         view.setViewportMargins(width, 0, 0, 0);
     place_gutter(view);
+}
+
+static void set_line_numbers_shown(TextView &view, bool show)
+{
+    if (view.show_line_numbers == show)
+        return;
+
+    view.show_line_numbers = show;
+    view.gutter->setVisible(show);
+    update_gutter_width(view);
 }
 
 static void apply_colors(TextView &view)
@@ -4103,6 +4111,9 @@ static void apply_appearance(TextView &view, const Theme &theme, const TextAppea
 // The editor's font: Consolas on Windows, with only vertical hinting so small sizes keep their fractional advances.
 static void apply_font_size(TextView &view, int pixels)
 {
+    if (view.code_font.pixelSize() == pixels)
+        return;
+
     dismiss_completion(view);
     QFont code = QFontDatabase::systemFont(QFontDatabase::FixedFont);
 #ifdef Q_OS_WIN
@@ -4533,6 +4544,7 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
     was_modified = false;
 
     gutter = new TextViewGutter(this);
+    show_line_numbers = true;
     QAccessible::installFactory(text_view_accessible);
     setFrameStyle(QFrame::NoFrame);
     setFocusPolicy(Qt::StrongFocus);

@@ -9,6 +9,8 @@
 #include "qt/RunPane.cpp"
 #include "qt/Editor.cpp"
 
+#include <QSettings>
+
 #include "editor_test.cpp"
 
 static CodeEdit *code_edit(QWidget *editor)
@@ -47,6 +49,16 @@ static QWidget *adapter_create_window(const QStringList &paths, int theme)
 
     window->openFiles(paths);
     return window;
+}
+
+// The settings the window saved into the scratch registry.
+static void adapter_record_settings()
+{
+    QSettings settings(QStringLiteral("Retina Code"), QStringLiteral("Qt Prototype"));
+    QStringList keys = settings.allKeys();
+    keys.sort();
+    for (const QString &key : keys)
+        window_print(QStringLiteral("setting %1 = %2").arg(key, settings.value(key).toString()));
 }
 
 // The memory readout changes every two seconds, so its timer stops and it shows a fixed reading.

@@ -15,6 +15,7 @@
 #include "Files.cpp"
 #include "Run.cpp"
 #include "Search.cpp"
+#include "Settings.cpp"
 
 // Qt platform layer.
 #include "qt/RunPane.cpp"
@@ -27,7 +28,12 @@ int main(int argc, char **argv)
     app.setApplicationName(QStringLiteral("Retina Code"));
     use_dark_widgets(app);
 
-    EditorWindow *window = create_window(nullptr);
+    // The settings live in the program's data folder: %APPDATA%\Retina Code on Windows.
+    QByteArray data_folder = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation).toUtf8();
+    settings_path = fs_path(byte_view(data_folder)) / "settings.ini";
+    load_editor_settings();
+
+    EditorWindow *window = create_window();
     window->show();
 
     // Open the files named on the command line, or the sample files when there are none.

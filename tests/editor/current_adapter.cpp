@@ -12,6 +12,7 @@
 #include "Files.cpp"
 #include "Run.cpp"
 #include "Search.cpp"
+#include "Settings.cpp"
 #include "qt/RunPane.cpp"
 #include "qt/TextView.cpp"
 #include "qt/Window.cpp"
@@ -39,21 +40,29 @@ static QWidget *adapter_create_editor(const QString &name, const QString &text, 
     return new TextView(name, text, QString(), themes[theme], font_size, look);
 }
 
-// The window reads its theme when it's created, from the settings the test writes into the scratch registry.
+// The settings file is a scratch one, which starts with only the theme, so the user's own is never read or changed.
 static QWidget *adapter_create_window(const QStringList &paths, int theme)
 {
-    begin_scratch_registry();
+    QByteArray scratch = QDir::temp().filePath(QStringLiteral("retina-code-test-settings.ini")).toUtf8();
+    settings_path = fs_path(byte_view(scratch));
+    EditorSettings settings;
+    settings.theme_name = themes[theme].name;
+    write_settings(settings_path, settings);
+    load_editor_settings();
 
-    {
-        QSettings settings(QStringLiteral("Retina Code"), QStringLiteral("Qt Prototype"));
-        settings.setValue(QStringLiteral("EditorTheme"), QString::fromLatin1(themes[theme].name));
-    }
-
-    EditorWindow *window = create_window(nullptr);
-    end_scratch_registry();
-
+    EditorWindow *window = create_window();
     open_files(*window, paths);
     return window;
+}
+
+// The settings file's lines.
+static void adapter_record_settings()
+{
+    std::string bytes;
+    read_file(settings_path, bytes);
+    QStringList lines = QString::fromUtf8(bytes).split(u'\n', Qt::SkipEmptyParts);
+    for (const QString &line : lines)
+        window_print(QStringLiteral("setting ") + line);
 }
 
 // The memory readout changes every two seconds, so its timer stops and it shows a fixed reading.
