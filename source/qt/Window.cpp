@@ -1533,6 +1533,7 @@ struct SettingsWindow : QDialog {
     void search_changed(const QString &text);
     void controls_changed();
     void theme_highlighted(int row);
+    void end_theme_preview();
     void font_chosen();
     void monospaced_toggled(bool only_monospaced);
     void reset_text_rendering();
@@ -1951,18 +1952,25 @@ void SettingsWindow::theme_highlighted(int row)
     controls_changed();
 }
 
-// The theme list's window hiding, however the list closed, ends the preview, and the list's highlight goes back to
-// the chosen theme, where it opens next. The settings window is hidden by then when it's closing, and then its
-// controls aren't read again.
+// The theme list's window hiding, however the list closed, ends the preview once Qt has finished closing it: a click
+// hides the list before the clicked row becomes the chosen one, and the preview must end on that row.
 bool SettingsWindow::eventFilter(QObject *object, QEvent *event)
 {
-    if (event->type() == QEvent::Hide && object == theme_picker->view()->window() && previewed_theme >= 0 && isVisible()) {
-        QSignalBlocker quiet(theme_picker);
-        theme_picker->view()->setCurrentIndex(theme_picker->model()->index(theme_picker->currentIndex(), 0));
-        previewed_theme = -1;
-        controls_changed();
-    }
+    if (object == theme_picker->view()->window() && event->type() == QEvent::Hide && previewed_theme >= 0)
+        QTimer::singleShot(0, this, &SettingsWindow::end_theme_preview);
     return QDialog::eventFilter(object, event);
+}
+
+// The chosen theme shows, and the list's highlight goes back to it, where the list opens next, without previewing
+// again. The settings window is hidden by then when it's closing, and then its controls aren't read again.
+void SettingsWindow::end_theme_preview()
+{
+    if (previewed_theme < 0 || !isVisible())
+        return;
+    QSignalBlocker quiet(theme_picker);
+    theme_picker->view()->setCurrentIndex(theme_picker->model()->index(theme_picker->currentIndex(), 0));
+    previewed_theme = -1;
+    controls_changed();
 }
 
 // The settings become what the controls say, the preview shows them now, and every window a moment later.
