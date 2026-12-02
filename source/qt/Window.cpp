@@ -52,7 +52,13 @@
 #include <filesystem>
 #include <vector>
 
-#ifdef Q_OS_WIN
+// The status bar's memory readout, for working on the editor: on Windows, and not in a release build, which
+// build.bat release makes with RELEASE_BUILD defined.
+#if defined(Q_OS_WIN) && !defined(RELEASE_BUILD)
+#define SHOWS_MEMORY
+#endif
+
+#ifdef SHOWS_MEMORY
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -317,7 +323,7 @@ struct EditorWindow : QMainWindow {
     QLabel *position_label = nullptr;
     QComboBox *language_picker = nullptr;
     QLabel *encoding_label = nullptr;
-    QLabel *memory_label = nullptr;          // on Windows only
+    QLabel *memory_label = nullptr;          // with SHOWS_MEMORY only
     int memory_timer = 0;
     QAction *line_numbers_action = nullptr;
     QAction *vim_mode_action = nullptr;
@@ -1957,7 +1963,7 @@ void SettingsWindow::reject()
     QDialog::reject();
 }
 
-#ifdef Q_OS_WIN
+#ifdef SHOWS_MEMORY
 // The process's private working set, and its whole working set.
 static void update_memory(EditorWindow &window)
 {
@@ -2235,7 +2241,7 @@ static EditorWindow *create_window()
     QObject::connect(window->tabs, &QTabWidget::tabCloseRequested, window, &EditorWindow::tab_close_requested);
     QObject::connect(window->language_picker, &QComboBox::activated, window, &EditorWindow::language_chosen);
 
-#ifdef Q_OS_WIN
+#ifdef SHOWS_MEMORY
     window->memory_label = new QLabel(window);
     window->memory_label->setToolTip(QStringLiteral("Resident memory for this process. MB = 1,000,000 bytes."));
     window->statusBar()->addPermanentWidget(window->memory_label);
@@ -2522,7 +2528,7 @@ void EditorWindow::language_chosen(int row)
 // doesn't restyle the text at every step.
 void EditorWindow::timerEvent(QTimerEvent *event)
 {
-#ifdef Q_OS_WIN
+#ifdef SHOWS_MEMORY
     if (event->timerId() == memory_timer) {
         update_memory(*this);
         return;
