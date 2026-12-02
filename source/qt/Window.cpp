@@ -43,6 +43,7 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QHeaderView>
+#include <QIconEngine>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -82,18 +83,70 @@ static const QTabBar *document_tab_bar(const QWidget *widget)
     return nullptr;
 }
 
+// The × every close button draws, a tab's and a title bar's, around its center: one filled shape, so both strokes
+// have the same coverage where they cross.
+static const QPointF CLOSE_CROSS[12] = {
+    {-3, -2}, {-2, -3}, {0, -1}, {2, -3}, {3, -2}, {1, 0},
+    {3, 2}, {2, 3}, {0, 1}, {-2, 3}, {-3, 2}, {-1, 0},
+};
+
+// The title bar close icon: the × a tab's close button draws, half as big again in a 16 px icon, drawn at the icon's
+// size in device pixels, so it's sharp at any display scale. It's fainter when not hovered, as a tab's is.
+struct CloseIconEngine : QIconEngine {
+    QColor color;
+
+    void paint(QPainter *painter, const QRect &rect, QIcon::Mode mode, QIcon::State) override
+    {
+        QColor tint = color;
+        tint.setAlpha(mode == QIcon::Disabled ? 80 : mode == QIcon::Active ? 230 : 170);
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(tint);
+        painter->translate(QRectF(rect).center());
+        painter->scale(rect.width() * 1.5 / 16, rect.height() * 1.5 / 16);
+        painter->drawPolygon(CLOSE_CROSS, 12);
+        painter->restore();
+    }
+
+    // Pixmaps start transparent, at the display's scale, which Qt's own don't.
+    QPixmap scaledPixmap(const QSize &size, QIcon::Mode mode, QIcon::State state, qreal scale) override
+    {
+        QPixmap pixmap(QSize(qRound(size.width() * scale), qRound(size.height() * scale)));
+        pixmap.fill(Qt::transparent);
+        pixmap.setDevicePixelRatio(scale);
+        QPainter painter(&pixmap);
+        paint(&painter, QRect(QPoint(0, 0), size), mode, state);
+        return pixmap;
+    }
+
+    QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override
+    {
+        return scaledPixmap(size, mode, state, 1);
+    }
+
+    QIconEngine *clone() const override
+    {
+        CloseIconEngine *engine = new CloseIconEngine;
+        engine->color = color;
+        return engine;
+    }
+};
+
 struct ApplicationStyle : QProxyStyle {
     ApplicationStyle() : QProxyStyle(QStringLiteral("Fusion")) {}
 
     // A combo box's list opens below the box, or above it without room, rather than over it with the current item
     // on the box, so the arrow keys go down the list from the box. A tree's selected row is highlighted across,
-    // indentation and arrow too.
+    // indentation and arrow too. A dock's title bar buttons have no frame, which would shrink their icons to 10 px.
     int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget, QStyleHintReturn *returned) const override
     {
         if (hint == SH_ComboBox_Popup)
             return 0;
         if (hint == SH_ItemView_ShowDecorationSelected)
             return 1;
+        if (hint == SH_DockWidget_ButtonsHaveFrame)
+            return 0;
         return QProxyStyle::styleHint(hint, option, widget, returned);
     }
 
@@ -143,13 +196,8 @@ struct ApplicationStyle : QProxyStyle {
             return;
         }
 
-        // The close button: an × on a rounded square while hovered or pressed. The × is one filled shape, so both
-        // strokes have the same coverage where they cross.
+        // The close button: an × on a rounded square while hovered or pressed.
         if (bar && element == PE_IndicatorTabClose) {
-            static const QPointF CROSS[12] = {
-                {-3, -2}, {-2, -3}, {0, -1}, {2, -3}, {3, -2}, {1, 0},
-                {3, 2}, {2, 3}, {0, 1}, {-2, 3}, {-3, 2}, {-1, 0},
-            };
             QRectF bounds(option->rect);
             bool hovered = option->state.testAnyFlags(State_MouseOver | State_Sunken);
             QColor tint = option->palette.color(QPalette::WindowText);
@@ -166,12 +214,23 @@ struct ApplicationStyle : QProxyStyle {
             tint.setAlpha(hovered || option->state.testFlag(State_Selected) ? 205 : 132);
             painter->translate(bounds.center());
             painter->setBrush(tint);
-            painter->drawPolygon(CROSS, 12);
+            painter->drawPolygon(CLOSE_CROSS, 12);
             painter->restore();
             return;
         }
 
         QProxyStyle::drawPrimitive(element, option, painter, widget);
+    }
+
+    // Title bars, the output pane's and the find bar's close button, close with the tabs' ×.
+    QIcon standardIcon(StandardPixmap icon, const QStyleOption *option, const QWidget *widget) const override
+    {
+        if (icon != SP_TitleBarCloseButton && icon != SP_DockWidgetCloseButton)
+            return QProxyStyle::standardIcon(icon, option, widget);
+
+        CloseIconEngine *engine = new CloseIconEngine;
+        engine->color = (option ? option->palette : QApplication::palette()).color(QPalette::WindowText);
+        return QIcon(engine);
     }
 
     QRect subElementRect(SubElement element, const QStyleOption *option, const QWidget *widget) const override
@@ -182,9 +241,13 @@ struct ApplicationStyle : QProxyStyle {
         return rect;
     }
 
-    // Fusion insets tab labels and buttons by half of these spaces.
+    // Fusion insets tab labels and buttons by half of these spaces. A dock's title bar button, the output pane's
+    // close button, is its 16 px icon and 2 px around it, a little bigger than a tab's.
     int pixelMetric(PixelMetric metric, const QStyleOption *option, const QWidget *widget) const override
     {
+        if (metric == PM_DockWidgetTitleBarButtonMargin)
+            return 2;
+
         int size = 0;
         switch (metric) {
             case PM_TabBarTabHSpace: size = 14; break;
@@ -1438,6 +1501,7 @@ struct SettingsWindow : QDialog {
     QLabel *page_heading = nullptr;
 
     QComboBox *theme_picker = nullptr;
+    int previewed_theme = -1;    // the theme the open list's highlighted row shows, or -1
     QFontComboBox *font_picker = nullptr;
     QCheckBox *monospaced_box = nullptr;
     QSpinBox *font_size_box = nullptr;
@@ -1463,10 +1527,12 @@ struct SettingsWindow : QDialog {
     void accept() override;
     void reject() override;
     void timerEvent(QTimerEvent *event) override;
+    bool eventFilter(QObject *object, QEvent *event) override;
 
     void page_chosen(QTreeWidgetItem *item);
     void search_changed(const QString &text);
     void controls_changed();
+    void theme_highlighted(int row);
     void font_chosen();
     void monospaced_toggled(bool only_monospaced);
     void reset_text_rendering();
@@ -1776,6 +1842,8 @@ static void show_settings_window(EditorWindow &window)
     QObject::connect(page_tree, &QTreeWidget::currentItemChanged, settings, &SettingsWindow::page_chosen);
     QObject::connect(search, &QLineEdit::textChanged, settings, &SettingsWindow::search_changed);
     QObject::connect(theme_picker, &QComboBox::currentIndexChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(theme_picker, &QComboBox::highlighted, settings, &SettingsWindow::theme_highlighted);
+    theme_picker->view()->window()->installEventFilter(settings);
     QObject::connect(font_picker, &QFontComboBox::activated, settings, &SettingsWindow::font_chosen);
     QObject::connect(monospaced_box, &QCheckBox::toggled, settings, &SettingsWindow::monospaced_toggled);
     QObject::connect(font_size_box, &QSpinBox::valueChanged, settings, &SettingsWindow::controls_changed);
@@ -1875,10 +1943,32 @@ void SettingsWindow::monospaced_toggled(bool only_monospaced)
     font_picker->setCurrentFont(shown);
 }
 
+// While the theme list is open, the theme of the row the arrow keys or the mouse are on shows, as if chosen. Closing
+// the list without choosing puts back the chosen one.
+void SettingsWindow::theme_highlighted(int row)
+{
+    previewed_theme = theme_picker->itemData(row).toInt();
+    controls_changed();
+}
+
+// The theme list's window hiding, however the list closed, ends the preview, and the list's highlight goes back to
+// the chosen theme, where it opens next. The settings window is hidden by then when it's closing, and then its
+// controls aren't read again.
+bool SettingsWindow::eventFilter(QObject *object, QEvent *event)
+{
+    if (event->type() == QEvent::Hide && object == theme_picker->view()->window() && previewed_theme >= 0 && isVisible()) {
+        QSignalBlocker quiet(theme_picker);
+        theme_picker->view()->setCurrentIndex(theme_picker->model()->index(theme_picker->currentIndex(), 0));
+        previewed_theme = -1;
+        controls_changed();
+    }
+    return QDialog::eventFilter(object, event);
+}
+
 // The settings become what the controls say, the preview shows them now, and every window a moment later.
 void SettingsWindow::controls_changed()
 {
-    int theme = theme_picker->currentData().toInt();
+    int theme = previewed_theme >= 0 ? previewed_theme : theme_picker->currentData().toInt();
     if (theme >= 0)
         current_theme = &themes[theme];
     editor_settings.font_size = font_size_box->value();
