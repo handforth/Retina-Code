@@ -372,7 +372,7 @@ enum Command {
     COMMAND_CURSOR_ABOVE, COMMAND_CURSOR_BELOW, COMMAND_CURSORS_TO_LINE_ENDS, COMMAND_NEXT_OCCURRENCE, COMMAND_ALL_OCCURRENCES,
     COMMAND_UNDO_CURSORS,
     COMMAND_ZOOM_IN, COMMAND_ZOOM_OUT, COMMAND_RESET_ZOOM, COMMAND_OUTPUT,
-    COMMAND_LINE_NUMBERS, COMMAND_VIM_MODE, COMMAND_SPLIT_RIGHT, COMMAND_SPLIT_DOWN,
+    COMMAND_LINE_NUMBERS, COMMAND_VIM_MODE, COMMAND_SPLIT_RIGHT, COMMAND_SPLIT_DOWN, COMMAND_MARKDOWN_PREVIEW,
 };
 
 // The settings every window shows, and the file that keeps them. current_theme is the theme the settings name. A
@@ -381,13 +381,26 @@ static EditorSettings editor_settings;
 static const Theme *current_theme;
 static fs::path settings_path;
 
+struct PreviewPane;
+
 // A group of tabs: a tab bar over the current tab's view, as Visual Studio Code's editor groups are. A window's
 // groups are the leaves of a tree of splitters, and each tab's view is a page of one group. A group stays in its
 // window; tabs move between groups and windows.
 struct TabGroup : QTabWidget {
+    PreviewPane *preview = nullptr;    // the Markdown preview following it, or null
+
     void tab_changed();
     void tab_close_requested(int index);
     bool eventFilter(QObject *object, QEvent *event) override;
+};
+
+// A Markdown preview beside a group, another leaf of the window's tree: one tab, "Preview name.md", over the preview,
+// so it looks like the groups beside it. It shows the group's current tab when that's Markdown.
+struct PreviewPane : QTabWidget {
+    MarkdownPreview preview;
+    TabGroup *followed_group = nullptr;
+
+    void close_requested();
 };
 
 // A splitter between groups, whose divider is a hairline in a band wide enough to grab. Double-clicking a divider
@@ -917,6 +930,8 @@ static void show_active_tab(EditorWindow &window)
     update_status(window);
 }
 
+static void follow_group(PreviewPane &pane);
+
 // What a tab's view reports: the status bar follows the caret, the tab's label shows whether the text is saved, and
 // the language picker shows the language detected.
 static void view_changed(void *context, TextView &view, uint32_t changes)
@@ -930,6 +945,8 @@ static void view_changed(void *context, TextView &view, uint32_t changes)
         update_tab_label(view);
     if ((changes & VIEW_LANGUAGE_CHANGED) && &view == active_view(window))
         update_language_picker(window);
+    if ((changes & VIEW_LANGUAGE_CHANGED) && group_of(&view)->preview && group_of(&view)->currentWidget() == &view)
+        follow_group(*group_of(&view)->preview);
     if (changes & VIEW_VIM_ACTION)
         QTimer::singleShot(0, &window, &EditorWindow::run_vim_action);
 }
@@ -968,11 +985,38 @@ static TextView *add_document_view(EditorWindow &window, TabGroup &group, TextDo
     return view;
 }
 
-// Every view of a document shows its name and saved state.
+// The pane a preview is the page of. QTabWidget keeps its pages in a stacked widget, its child.
+static PreviewPane *pane_of(const MarkdownPreview *preview)
+{
+    return static_cast<PreviewPane *>(preview->parentWidget()->parentWidget());
+}
+
+static void update_preview_label(PreviewPane &pane)
+{
+    QString label = QStringLiteral("Preview");
+    if (pane.preview.document)
+        label += u' ' + pane.preview.document->name;
+    label.replace(u'&', QStringLiteral("&&"));
+    pane.setTabText(0, label);
+}
+
+// Every view of a document shows its name and saved state, and every preview of it its name.
 static void update_document_labels(TextDocument &document)
 {
     for (TextView *view : document.views)
         update_tab_label(*view);
+    for (MarkdownPreview *preview : document.previews)
+        update_preview_label(*pane_of(preview));
+}
+
+// A preview shows its group's current tab when that's Markdown, and keeps the last one when it isn't.
+static void follow_group(PreviewPane &pane)
+{
+    TextView *view = static_cast<TextView *>(pane.followed_group->currentWidget());
+    if (!view || view->document.text.language != Language::Markdown || &view->document == pane.preview.document)
+        return;
+    show_markdown_document(pane.preview, &view->document);
+    update_preview_label(pane);
 }
 
 // The group the menus, status bar and find bar work on. Its current tab's highlight shows.
@@ -1055,6 +1099,9 @@ static void show_settings_in_every_window()
         for (TabGroup *group : groups) {
             if (group->currentWidget())
                 show_settings_in_view(*static_cast<TextView *>(group->currentWidget()));
+            if (group->preview)
+                apply_markdown_style(group->preview->preview, *current_theme, editor_settings.text_appearance, editor_settings.font_size,
+                                     QString::fromStdString(editor_settings.font_name));
         }
         show_active_tab(*window);
     }
@@ -1492,12 +1539,20 @@ static void write_session_splitter(SessionWriting &writing, const EditorWindow &
         writing.text += ' ' + std::to_string(size);
     writing.text += '\n';
 
-    // Panes that aren't tabs aren't kept yet.
     for (int child = 0; child < splitter->count(); ++child) {
         TabGroup *group = dynamic_cast<TabGroup *>(splitter->widget(child));
         GroupSplitter *inner = dynamic_cast<GroupSplitter *>(splitter->widget(child));
+        PreviewPane *pane = dynamic_cast<PreviewPane *>(splitter->widget(child));
         if (inner)
             write_session_splitter(writing, window, inner);
+        if (pane) {
+            std::vector<TabGroup *> groups;
+            collect_groups(window.root_splitter, groups);
+            size_t number = 0;
+            while (number < groups.size() && groups[number] != pane->followed_group)
+                number += 1;
+            writing.text += "preview = " + std::to_string(number) + '\n';
+        }
         if (!group)
             continue;
 
@@ -1698,32 +1753,19 @@ static TabGroup *split_group(EditorWindow &window, TabGroup *group, Qt::Orientat
     return added;
 }
 
-// Removes an empty group, which mustn't be the window's last. The group after it on screen, or before it when it's
-// the last on screen, becomes active if it was. A splitter left with one child gives its room to that child. When that child is a splitter, it runs the way the
-// splitter's parent does, so its children join the parent's.
-static void remove_group(EditorWindow &window, TabGroup *group)
+// Removes a leaf of the tree, a group or a pane that isn't tabs, and deletes it once its events are done. A splitter
+// left with one child gives its room to that child. When that child is a splitter, it runs the way the splitter's
+// parent does, so its children join the parent's.
+static void remove_leaf(EditorWindow &window, QWidget *leaf)
 {
-    std::vector<TabGroup *> groups;
-    collect_groups(window.root_splitter, groups);
-    size_t screen_index = 0;
-    while (groups[screen_index] != group)
-        screen_index += 1;
-    TabGroup *neighbor = screen_index + 1 < groups.size() ? groups[screen_index + 1] : groups[screen_index - 1];
-
-    QSplitter *parent = static_cast<QSplitter *>(group->parentWidget());
-    int index = parent->indexOf(group);
+    QSplitter *parent = static_cast<QSplitter *>(leaf->parentWidget());
+    int index = parent->indexOf(leaf);
     QList<int> sizes = parent->sizes();
     sizes.removeAt(index);
-    group->hide();
-    group->setParent(nullptr);
-    group->deleteLater();
+    leaf->hide();
+    leaf->setParent(nullptr);
+    leaf->deleteLater();
     parent->setSizes(sizes);
-
-    if (window.active_group == group) {
-        window.active_group = neighbor;
-        neighbor->tabBar()->update();
-        show_active_tab(window);
-    }
 
     if (parent->count() > 1)
         return;
@@ -1767,6 +1809,92 @@ static void remove_group(EditorWindow &window, TabGroup *group)
     }
     delete parent;
     grandparent->setSizes(outer_sizes);
+}
+
+// Closes a preview. Its document lets go of it at once, and the pane goes once its events are done.
+static void close_preview(EditorWindow &window, PreviewPane &pane)
+{
+    pane.followed_group->preview = nullptr;
+    show_markdown_document(pane.preview, nullptr);
+    remove_leaf(window, &pane);
+}
+
+static void link_preview(PreviewPane &pane, TabGroup &group)
+{
+    pane.followed_group = &group;
+    group.preview = &pane;
+    follow_group(pane);
+}
+
+// Removes an empty group, which mustn't be the window's last. The group after it on screen, or before it when it's
+// the last on screen, becomes active if it was, and takes its preview unless it has its own.
+static void remove_group(EditorWindow &window, TabGroup *group)
+{
+    std::vector<TabGroup *> groups;
+    collect_groups(window.root_splitter, groups);
+    size_t screen_index = 0;
+    while (groups[screen_index] != group)
+        screen_index += 1;
+    TabGroup *neighbor = screen_index + 1 < groups.size() ? groups[screen_index + 1] : groups[screen_index - 1];
+
+    PreviewPane *pane = group->preview;
+    if (pane && neighbor->preview)
+        close_preview(window, *pane);
+    else if (pane)
+        link_preview(*pane, *neighbor);
+
+    remove_leaf(window, group);
+    if (window.active_group == group) {
+        window.active_group = neighbor;
+        neighbor->tabBar()->update();
+        show_active_tab(window);
+    }
+}
+
+// A preview pane, not yet following a group, in the editor's settings.
+static PreviewPane *make_preview_pane()
+{
+    PreviewPane *pane = new PreviewPane;
+    pane->setDocumentMode(true);
+    pane->setTabsClosable(true);
+    pane->setElideMode(Qt::ElideMiddle);
+    pane->addTab(&pane->preview, QString());
+    QObject::connect(pane, &QTabWidget::tabCloseRequested, pane, &PreviewPane::close_requested);
+    apply_markdown_style(pane->preview, *current_theme, editor_settings.text_appearance, editor_settings.font_size,
+                         QString::fromStdString(editor_settings.font_name));
+    update_preview_label(*pane);
+    return pane;
+}
+
+// Ctrl+K V: a preview right of the active group showing its Markdown tab, or when the group has a preview, closing it.
+// The tab keeps focus. Splitters made or closed around its group move focus away, so it's given back.
+static void toggle_markdown_preview(EditorWindow &window)
+{
+    TabGroup *group = window.active_group;
+    TextView *view = active_view(window);
+    if (group->preview) {
+        close_preview(window, *group->preview);
+        if (view)
+            select_tab(window, view);
+        return;
+    }
+    if (!view || view->document.text.language != Language::Markdown)
+        return;
+
+    PreviewPane *pane = make_preview_pane();
+    put_beside_leaf(group, pane, Qt::Horizontal, true);
+    link_preview(*pane, *group);
+    select_tab(window, view);
+}
+
+// The close button: the group the preview followed takes focus.
+void PreviewPane::close_requested()
+{
+    EditorWindow &window = window_of(this);
+    TabGroup *group = followed_group;
+    close_preview(window, *this);
+    if (group->currentWidget())
+        select_tab(window, static_cast<TextView *>(group->currentWidget()));
 }
 
 // A window keeps one group at least, beside any panes that aren't tabs.
@@ -2805,6 +2933,11 @@ static EditorWindow *create_window()
     add_command(view_menu, "Split &Down", COMMAND_SPLIT_DOWN, QKeySequence(Qt::CTRL | Qt::Key_K, Qt::CTRL | Qt::Key_Backslash),
                 QKeySequence::UnknownKey);
 
+    // Visual Studio Code's keys for the preview to the side, Control+K V, and Control+Shift+V.
+    view_menu->addSeparator();
+    add_command(view_menu, "&Markdown Preview", COMMAND_MARKDOWN_PREVIEW, none, QKeySequence::UnknownKey)
+        ->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_K, Qt::NoModifier | Qt::Key_V), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V)});
+
     QObject::connect(window->menuBar(), &QMenuBar::triggered, window, &EditorWindow::command_chosen);
     QObject::connect(qApp, &QApplication::focusChanged, window, &EditorWindow::focus_changed);
     QObject::connect(window->language_picker, &QComboBox::activated, window, &EditorWindow::language_chosen);
@@ -2914,12 +3047,26 @@ struct RestoredSplitter {
     QList<int> sizes;
 };
 
-// A restored window drops the groups left empty by tabs that couldn't come back, keeping at least one, makes the
-// group the session named active, and shows.
-static void show_restored_window(EditorWindow &window, TabGroup *active)
+// A preview session.ini opened, and the number of the group it follows, which may come after it.
+struct RestoredPreview {
+    PreviewPane *pane;
+    int group_number;
+};
+
+// A restored window links its previews to their groups, drops the groups left empty by tabs that couldn't come back,
+// keeping at least one, makes the group the session named active, and shows. A preview whose group is gone, or taken
+// by another preview, goes too.
+static void show_restored_window(EditorWindow &window, TabGroup *active, const std::vector<RestoredPreview> &previews)
 {
     std::vector<TabGroup *> groups;
     collect_groups(window.root_splitter, groups);
+    for (const RestoredPreview &restored : previews) {
+        bool has_group = restored.group_number >= 0 && size_t(restored.group_number) < groups.size();
+        if (has_group && !groups[size_t(restored.group_number)]->preview)
+            link_preview(*restored.pane, *groups[size_t(restored.group_number)]);
+        else
+            remove_leaf(window, restored.pane);
+    }
     if (groups.empty()) {
         window.active_group = make_group(window);
         window.root_splitter->addWidget(window.active_group);
@@ -2949,6 +3096,7 @@ static EditorWindow *restore_session()
     EditorWindow *window = nullptr;
     TabGroup *active = nullptr;
     std::vector<RestoredSplitter> splitters;
+    std::vector<RestoredPreview> previews;
     SessionTab tab;
     size_t at = 0;
     std::string_view name, value;
@@ -2956,13 +3104,14 @@ static EditorWindow *restore_session()
         QString text = QString::fromUtf8(value.data(), qsizetype(value.size()));
         if (name == "window") {
             if (window)
-                show_restored_window(*window, active);
+                show_restored_window(*window, active, previews);
             window = create_window();
             window->restoreGeometry(QByteArray::fromHex(text.toLatin1()));
             delete window->active_group;
             window->active_group = nullptr;
             active = nullptr;
             splitters.clear();
+            previews.clear();
         } else if (name == "split" && window) {
             QStringList words = text.split(u' ', Qt::SkipEmptyParts);
             RestoredSplitter restored;
@@ -2981,6 +3130,11 @@ static EditorWindow *restore_session()
             (splitters.empty() ? window->root_splitter : splitters.back().splitter)->addWidget(window->active_group);
             if (value == "active")
                 active = window->active_group;
+        } else if (name == "preview" && window) {
+            RestoredPreview restored = {make_preview_pane(), -1};
+            read_setting_int(value, restored.group_number);
+            (splitters.empty() ? window->root_splitter : splitters.back().splitter)->addWidget(restored.pane);
+            previews.push_back(restored);
         } else if (name == "tab") {
             if (window && !window->active_group) {
                 window->active_group = make_group(*window);
@@ -3023,7 +3177,7 @@ static EditorWindow *restore_session()
     }
 
     if (window) {
-        show_restored_window(*window, active);
+        show_restored_window(*window, active, previews);
         if (active_view(*window))
             select_tab(*window, active_view(*window));
     }
@@ -3073,6 +3227,7 @@ void EditorWindow::command_chosen(QAction *action)
 
         case COMMAND_SPLIT_RIGHT: split_active_group(*this, Qt::Horizontal); break;
         case COMMAND_SPLIT_DOWN: split_active_group(*this, Qt::Vertical); break;
+        case COMMAND_MARKDOWN_PREVIEW: toggle_markdown_preview(*this); break;
 
         case COMMAND_UNDO: run_edit_menu_command(*this, EditCommand::Undo); break;
         case COMMAND_REDO: run_edit_menu_command(*this, EditCommand::Redo); break;
@@ -3197,6 +3352,8 @@ void TabGroup::tab_changed()
 {
     if (currentWidget())
         show_settings_in_view(*static_cast<TextView *>(currentWidget()));
+    if (preview)
+        follow_group(*preview);
     check_files_on_disk(false);
     EditorWindow *window = dynamic_cast<EditorWindow *>(this->window());
     if (window && window->active_group == this)

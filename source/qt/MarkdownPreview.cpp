@@ -57,9 +57,9 @@ struct MarkdownTextBox {
 
 struct MarkdownPreview final : QAbstractScrollArea {
     MarkdownPreview();
+    ~MarkdownPreview() override;
 
-    TextDocument *document = nullptr;        // the document shown, or null
-    QWidget *followed_group = nullptr;       // the window's group whose Markdown tab it shows
+    TextDocument *document = nullptr;        // the document shown, or null, which lists this preview
 
     // The document's blocks, where they go, and the order they're drawn in: the document's flow, then the footnotes
     // GitHub gathers at the end, by number.
@@ -1174,11 +1174,34 @@ static void read_markdown_document(MarkdownPreview &preview)
     preview.viewport()->update();
 }
 
-// Shows a document, or nothing.
+// Shows a document, or nothing, from its top. The document shown lists the preview, so its edits come here.
 static void show_markdown_document(MarkdownPreview &preview, TextDocument *document)
 {
+    if (preview.document) {
+        std::vector<MarkdownPreview *> &previews = preview.document->previews;
+        for (size_t index = 0; index < previews.size(); ++index) {
+            if (previews[index] == &preview) {
+                previews.erase(previews.begin() + ptrdiff_t(index));
+                break;
+            }
+        }
+    }
+    if (document)
+        document->previews.push_back(&preview);
+
     preview.document = document;
     preview.verticalScrollBar()->setValue(0);
+    read_markdown_document(preview);
+}
+
+MarkdownPreview::~MarkdownPreview()
+{
+    show_markdown_document(*this, nullptr);
+}
+
+// An edit to the document shown: its blocks are read again.
+static void update_markdown_preview(MarkdownPreview &preview, TextChange)
+{
     read_markdown_document(preview);
 }
 

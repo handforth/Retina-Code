@@ -155,9 +155,12 @@ struct CompletionWords {
     LexState incoming, outgoing;          // the lexer states around that line when they were collected
 };
 
+struct MarkdownPreview;
+
 // A file's text and what belongs to the file rather than to how it's shown: the buffer with its undo history, the
 // file it's saved to, its language and indentation, and the session's draft of it. One or more views show it, each
-// with its own caret, scroll and layout. Its first view makes it, and its last view frees it.
+// with its own caret, scroll and layout. Its first view makes it, and its last view frees it. Markdown previews can
+// show it too.
 struct TextDocument {
     TextBuffer text;
     QString name;
@@ -178,7 +181,12 @@ struct TextDocument {
     uint32_t draft_text_version = 0;
 
     std::vector<TextView *> views;     // the views showing it
+    std::vector<MarkdownPreview *> previews;
 };
+
+// MarkdownPreview.cpp, included after this file, takes up a document's edits and lets go of a document closing.
+static void update_markdown_preview(MarkdownPreview &preview, TextChange change);
+static void show_markdown_document(MarkdownPreview &preview, TextDocument *document);
 
 class TextView final : public QAbstractScrollArea {
 public:
@@ -1390,6 +1398,8 @@ static void react_to_text_change(TextView &view)
         if (other != &view)
             follow_text_change(*other, change, false);
     }
+    for (MarkdownPreview *preview : document.previews)
+        update_markdown_preview(*preview, change);
     text.lexed_end_line = NO_POSITION;
 
     if (text.modified != document.was_modified) {
@@ -4967,8 +4977,11 @@ TextView::~TextView()
             break;
         }
     }
-    if (views.empty())
+    if (views.empty()) {
+        while (!document.previews.empty())
+            show_markdown_document(*document.previews.back(), nullptr);
         delete &document;
+    }
 }
 
 bool TextView::event(QEvent *event)
