@@ -73,8 +73,12 @@ void read_settings(const fs::path &path, EditorSettings &settings)
     while (read_setting_line(bytes, at, name, value)) {
         if (name == "theme")
             settings.theme_name.assign(value);
+        else if (name == "font")
+            settings.font_name.assign(value);
         else if (name == "font_size")
             read_setting_int(value, settings.font_size);
+        else if (name == "line_height")
+            read_setting_int(value, settings.line_height);
         else if (name == "show_line_numbers")
             read_setting_bool(value, settings.show_line_numbers);
         else if (name == "vim_mode")
@@ -92,14 +96,15 @@ void read_settings(const fs::path &path, EditorSettings &settings)
 
 bool write_settings(const fs::path &path, const EditorSettings &settings)
 {
-    // Theme names are short; a longer one, which no theme has, is cut.
+    // Theme and font names are short; a longer one, which no theme or font family has, is cut.
     const TextAppearance &text = settings.text_appearance;
-    char bytes[512];
+    char bytes[640];
     int length = std::snprintf(bytes, sizeof bytes,
-                               "theme = %.100s\nfont_size = %d\nshow_line_numbers = %s\nvim_mode = %s\n"
-                               "text_stroke = %d\ntext_saturation = %d\ntext_brightness = %d\ntext_contrast = %d\n",
-                               settings.theme_name.c_str(), settings.font_size, settings.show_line_numbers ? "true" : "false",
-                               settings.vim_mode ? "true" : "false", text.stroke, text.saturation, text.brightness, text.contrast);
+                               "theme = %.100s\nfont = %.100s\nfont_size = %d\nline_height = %d\nshow_line_numbers = %s\n"
+                               "vim_mode = %s\ntext_stroke = %d\ntext_saturation = %d\ntext_brightness = %d\ntext_contrast = %d\n",
+                               settings.theme_name.c_str(), settings.font_name.c_str(), settings.font_size, settings.line_height,
+                               settings.show_line_numbers ? "true" : "false", settings.vim_mode ? "true" : "false", text.stroke,
+                               text.saturation, text.brightness, text.contrast);
 
     // Written beside the file, then renamed over it.
     std::error_code error;

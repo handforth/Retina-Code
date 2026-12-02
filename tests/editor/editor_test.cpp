@@ -2122,11 +2122,22 @@ static QDialog *open_settings_window(QWidget *window)
     return nullptr;
 }
 
+// The settings window's theme dropdown, which isn't its only combo box.
+static QComboBox *settings_theme_picker(QDialog *settings)
+{
+    QList<QComboBox *> boxes = settings->findChildren<QComboBox *>();
+    for (QComboBox *box : boxes) {
+        if (box->accessibleName() == QStringLiteral("Color theme"))
+            return box;
+    }
+    return nullptr;
+}
+
 // What the settings window's controls show, and whether Apply has anything to do.
 static void record_settings_window(QDialog *settings)
 {
     QStringList parts;
-    parts.append(settings->findChild<QComboBox *>()->currentText());
+    parts.append(settings_theme_picker(settings)->currentText());
     parts.append(settings->findChild<QSpinBox *>()->text());
     QList<QSlider *> sliders = settings->findChildren<QSlider *>();
     for (QSlider *slider : sliders)
@@ -2278,7 +2289,7 @@ static int run_window(const char *output_path)
         window_print(QStringLiteral("no settings window"));
     } else {
         record_settings_window(settings);
-        QComboBox *themes = settings->findChild<QComboBox *>();
+        QComboBox *themes = settings_theme_picker(settings);
         themes->setCurrentIndex(themes->findText(QStringLiteral("Solarized Light")));
         let_settings_show();
         record_window(window, "pick a theme");

@@ -7,11 +7,13 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QDir>
 #include <QDropEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontComboBox>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QGridLayout>
@@ -19,7 +21,6 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -41,6 +42,7 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolButton>
+#include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -57,7 +59,7 @@
 #endif
 
 //
-// The style: Fusion, with flat document tabs.
+// The style: Fusion, with flat document tabs, and lists that drop down from their boxes.
 //
 
 // The tab bar a style call is for, when it's a document-mode bar along the top like the window's. The close buttons
@@ -73,8 +75,20 @@ static const QTabBar *document_tab_bar(const QWidget *widget)
     return nullptr;
 }
 
-struct DocumentTabStyle : QProxyStyle {
-    DocumentTabStyle() : QProxyStyle(QStringLiteral("Fusion")) {}
+struct ApplicationStyle : QProxyStyle {
+    ApplicationStyle() : QProxyStyle(QStringLiteral("Fusion")) {}
+
+    // A combo box's list opens below the box, or above it without room, rather than over it with the current item
+    // on the box, so the arrow keys go down the list from the box. A tree's selected row is highlighted across,
+    // indentation and arrow too.
+    int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget, QStyleHintReturn *returned) const override
+    {
+        if (hint == SH_ComboBox_Popup)
+            return 0;
+        if (hint == SH_ItemView_ShowDecorationSelected)
+            return 1;
+        return QProxyStyle::styleHint(hint, option, widget, returned);
+    }
 
     // A tab is a faint tint over the window's color, stronger when hovered and stronger still when current, with
     // hairline edges and the highlight color along the bottom of the current one.
@@ -178,7 +192,7 @@ struct DocumentTabStyle : QProxyStyle {
 // Fusion's dark colors, or a dark palette of our own where the platform can't give them.
 static void use_dark_widgets(QApplication &application)
 {
-    application.setStyle(new DocumentTabStyle);
+    application.setStyle(new ApplicationStyle);
     application.styleHints()->setColorScheme(Qt::ColorScheme::Dark);
     if (application.palette().color(QPalette::Window).lightness() >= 128) {
         QPalette palette(QColor(53, 53, 53), QColor(35, 35, 35));
@@ -255,6 +269,7 @@ impl Entry {
 static const char UTF8_BOM[] = "\xef\xbb\xbf";
 static const int THEME_COUNT = int(sizeof themes / sizeof themes[0]);
 static const int MINIMUM_FONT_SIZE = 9, MAXIMUM_FONT_SIZE = 36;    // in pixels
+static const int MINIMUM_LINE_HEIGHT = 100, MAXIMUM_LINE_HEIGHT = 200;    // in percent of the font's line spacing
 
 // The text appearance panel's sliders, in percent, and the settings that keep them.
 struct AppearanceControl {
@@ -667,7 +682,7 @@ static void replace_match(EditorWindow &window)
 static void show_settings_in_view(TextView &view)
 {
     apply_appearance(view, *current_theme, editor_settings.text_appearance);
-    apply_font_size(view, editor_settings.font_size);
+    apply_font(view, QString::fromStdString(editor_settings.font_name), editor_settings.font_size, editor_settings.line_height);
     set_line_numbers_shown(view, editor_settings.show_line_numbers);
     set_vim_mode(view, editor_settings.vim_mode);
 }
@@ -1351,13 +1366,36 @@ static const Theme &find_theme(std::string_view name)
 // The settings window.
 //
 
-// Sections on the left, the section's page on the right with a preview of the editor under it, and OK, Cancel and
-// Apply. Every change shows at once in the preview and in every window; Apply and OK keep the changes in
-// settings.ini, and Cancel or closing the window puts back the kept settings. The window is application-modal, so
-// nothing else changes the settings while it's open, and it lives only while it's open.
+// A page of the settings window: the sidebar group it's under, its name, and other words the search finds it by.
+struct SettingsPage {
+    const char *group;
+    const char *title;
+    const char *keywords;
+};
+
+static const int SETTINGS_PAGE_COUNT = 4;
+static const SettingsPage SETTINGS_PAGES[SETTINGS_PAGE_COUNT] = {
+    {"Appearance", "Color Theme", "theme color colour scheme dark light"},
+    {"Appearance", "Text Rendering", "stroke weight saturation brightness contrast"},
+    {"Editor", "General", "line numbers gutter vim mode keyboard keys"},
+    {"Editor", "Font", "font family typeface size line height spacing"},
+};
+
+// A search field over a tree of the pages by group on the left; the page on the right under its name, with a preview
+// of the editor under it; and OK, Cancel and Apply. Every change shows at once in the preview and in every window;
+// Apply and OK keep the changes in settings.ini, and Cancel or closing the window puts back the kept settings. The
+// window is application-modal, so nothing else changes the settings while it's open, and it lives only while it's
+// open.
 struct SettingsWindow : QDialog {
+    QTreeWidget *page_tree = nullptr;
+    QTreeWidgetItem *page_items[SETTINGS_PAGE_COUNT] = {};
+    QStackedWidget *pages = nullptr;
+    QLabel *page_heading = nullptr;
+
     QComboBox *theme_picker = nullptr;
+    QFontComboBox *font_picker = nullptr;
     QSpinBox *font_size_box = nullptr;
+    QDoubleSpinBox *line_height_box = nullptr;
     QSlider *appearance_sliders[APPEARANCE_CONTROL_COUNT] = {};
     QLabel *appearance_numbers[APPEARANCE_CONTROL_COUNT] = {};
     QCheckBox *line_numbers_box = nullptr;
@@ -1365,9 +1403,11 @@ struct SettingsWindow : QDialog {
     TextView *preview = nullptr;
     QPushButton *apply_button = nullptr;
 
-    // The settings in settings.ini, as the window opened or at the last Apply.
+    // The settings in settings.ini, as the window opened or at the last Apply, and the family the font box showed for
+    // them. The box may not list the font in use, the default one included, and then shows another.
     EditorSettings kept_settings;
     const Theme *kept_theme = nullptr;
+    QString kept_font_family;
 
     // Shows changes in every window a moment after the controls change, so a dragged slider restyles every tab at
     // most once in 40 ms. The preview shows them at once.
@@ -1378,17 +1418,31 @@ struct SettingsWindow : QDialog {
     void reject() override;
     void timerEvent(QTimerEvent *event) override;
 
+    void page_chosen(QTreeWidgetItem *item);
+    void search_changed(const QString &text);
     void controls_changed();
     void reset_text_rendering();
     void apply_settings();
 };
 
-// A group box holding a form, which a page lays out from the top.
+// A page, laid out from the top.
+static QVBoxLayout *add_settings_page(QStackedWidget *pages)
+{
+    QWidget *page = new QWidget;
+    pages->addWidget(page);
+    QVBoxLayout *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    return layout;
+}
+
+// A group box holding a form whose fields keep their own width, as a page's part.
 static QFormLayout *add_settings_group(QVBoxLayout *page, const char *title)
 {
     QGroupBox *group = new QGroupBox(QString::fromLatin1(title));
     page->addWidget(group);
-    return new QFormLayout(group);
+    QFormLayout *form = new QFormLayout(group);
+    form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+    return form;
 }
 
 static void show_settings_window(EditorWindow &window)
@@ -1400,20 +1454,16 @@ static void show_settings_window(EditorWindow &window)
     settings->kept_settings = editor_settings;
     settings->kept_theme = current_theme;
 
-    // The pages, one a section.
+    // The pages, in SETTINGS_PAGES's order.
     QStackedWidget *pages = new QStackedWidget;
-    QWidget *appearance_page = new QWidget;
-    QWidget *text_page = new QWidget;
-    QWidget *editor_page = new QWidget;
-    pages->addWidget(appearance_page);
-    pages->addWidget(text_page);
-    pages->addWidget(editor_page);
+    QVBoxLayout *theme_page = add_settings_page(pages);
+    QVBoxLayout *text_page = add_settings_page(pages);
+    QVBoxLayout *general_page = add_settings_page(pages);
+    QVBoxLayout *font_page = add_settings_page(pages);
 
-    // Appearance: the color theme, light ones then dark ones under headings, each list alphabetical, as AppKit's
-    // theme menu lists them. A heading can't be chosen, and the arrow keys pass over it.
-    QVBoxLayout *appearance = new QVBoxLayout(appearance_page);
-    appearance->setContentsMargins(0, 0, 0, 0);
-    QFormLayout *theme_form = add_settings_group(appearance, "Color Theme");
+    // Color Theme: light themes then dark ones under headings, each list alphabetical, as AppKit's theme menu lists
+    // them. A heading can't be chosen, and the arrow keys pass over it.
+    QFormLayout *theme_form = add_settings_group(theme_page, "Color Theme");
     QComboBox *theme_picker = new QComboBox;
     theme_picker->setAccessibleName(QStringLiteral("Color theme"));
     theme_picker->setMaxVisibleItems(24);
@@ -1441,33 +1491,23 @@ static void show_settings_window(EditorWindow &window)
     }
     theme_picker->setCurrentIndex(theme_picker->findData(int(current_theme - themes)));
     theme_form->addRow(QStringLiteral("Theme:"), theme_picker);
-
-    QFormLayout *font_form = add_settings_group(appearance, "Font");
-    QSpinBox *font_size_box = new QSpinBox;
-    font_size_box->setRange(MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
-    font_size_box->setSuffix(QStringLiteral(" px"));
-    font_size_box->setValue(editor_settings.font_size);
-    font_size_box->setAccessibleName(QStringLiteral("Font size"));
-    font_size_box->setToolTip(QStringLiteral("Editor font size in logical pixels, before display scaling."));
-    font_form->addRow(QStringLiteral("Size:"), font_size_box);
-    appearance->addStretch(1);
+    theme_page->addStretch(1);
 
     // Text Rendering: a slider for each control, with its value beside it, and Reset.
-    QVBoxLayout *text = new QVBoxLayout(text_page);
-    text->setContentsMargins(0, 0, 0, 0);
-    QFormLayout *text_form = add_settings_group(text, "Text Rendering");
+    QFormLayout *text_form = add_settings_group(text_page, "Text Rendering");
     for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
         const AppearanceControl &control = APPEARANCE_CONTROLS[index];
         QSlider *slider = new QSlider(Qt::Horizontal);
         slider->setRange(control.minimum, control.maximum);
         slider->setPageStep(5);
         slider->setValue(editor_settings.text_appearance.*control.value);
+        slider->setMinimumWidth(280);
         slider->setAccessibleName(QString::fromLatin1(control.label));
         QLabel *number = new QLabel(QString::number(slider->value()) + u'%');
         number->setMinimumWidth(number->fontMetrics().horizontalAdvance(QStringLiteral("160%")) + 4);
         number->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         QHBoxLayout *row = new QHBoxLayout;
-        row->addWidget(slider, 1);
+        row->addWidget(slider);
         row->addWidget(number);
         text_form->addRow(QString::fromLatin1(control.label) + u':', row);
         settings->appearance_sliders[index] = slider;
@@ -1475,66 +1515,154 @@ static void show_settings_window(EditorWindow &window)
     }
     QPushButton *reset = new QPushButton(QStringLiteral("&Reset"));
     reset->setToolTip(QStringLiteral("Put every text rendering control back to its default."));
-    QHBoxLayout *reset_row = new QHBoxLayout;
-    reset_row->addStretch(1);
-    reset_row->addWidget(reset);
-    text_form->addRow(reset_row);
-    text->addStretch(1);
+    text_form->addRow(QString(), reset);
+    text_page->addStretch(1);
 
-    // Editor: what shows beside the text, and how keys edit it.
-    QVBoxLayout *editor = new QVBoxLayout(editor_page);
-    editor->setContentsMargins(0, 0, 0, 0);
+    // General: what shows beside the text, and how keys edit it.
     QCheckBox *line_numbers_box = new QCheckBox(QStringLiteral("Show line &numbers"));
     line_numbers_box->setChecked(editor_settings.show_line_numbers);
-    add_settings_group(editor, "Display")->addRow(line_numbers_box);
+    add_settings_group(general_page, "Display")->addRow(line_numbers_box);
     QCheckBox *vim_mode_box = new QCheckBox(QStringLiteral("&Vim mode"));
     vim_mode_box->setChecked(editor_settings.vim_mode);
     vim_mode_box->setToolTip(QStringLiteral("Edit with Vim's modes and keys."));
-    add_settings_group(editor, "Keyboard")->addRow(vim_mode_box);
-    editor->addStretch(1);
+    add_settings_group(general_page, "Keyboard")->addRow(vim_mode_box);
+    general_page->addStretch(1);
 
-    // The preview: the sample's opening lines as the editor shows them, with "active" selected on the caret's line.
-    // It's only a picture, so it has no scroll bars and takes no focus or clicks.
+    // Font: the monospaced families, then the size and the line height side by side.
+    QFormLayout *font_form = add_settings_group(font_page, "Font");
+    QFontComboBox *font_picker = new QFontComboBox;
+    font_picker->setFontFilters(QFontComboBox::MonospacedFonts);
+    font_picker->setEditable(false);
+    font_picker->setAccessibleName(QStringLiteral("Font"));
+    QFont shown_font = default_code_font();
+    if (!editor_settings.font_name.empty())
+        shown_font.setFamily(QString::fromStdString(editor_settings.font_name));
+    font_picker->setCurrentFont(shown_font);
+    settings->kept_font_family = font_picker->currentFont().family();
+    font_form->addRow(QStringLiteral("&Font:"), font_picker);
+
+    QSpinBox *font_size_box = new QSpinBox;
+    font_size_box->setRange(MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
+    font_size_box->setSuffix(QStringLiteral(" px"));
+    font_size_box->setValue(editor_settings.font_size);
+    font_size_box->setAccessibleName(QStringLiteral("Font size"));
+    font_size_box->setToolTip(QStringLiteral("Editor font size in logical pixels, before display scaling."));
+    QDoubleSpinBox *line_height_box = new QDoubleSpinBox;
+    line_height_box->setRange(MINIMUM_LINE_HEIGHT / 100.0, MAXIMUM_LINE_HEIGHT / 100.0);
+    line_height_box->setSingleStep(0.1);
+    line_height_box->setDecimals(1);
+    line_height_box->setValue(editor_settings.line_height / 100.0);
+    line_height_box->setAccessibleName(QStringLiteral("Line height"));
+    line_height_box->setToolTip(QStringLiteral("Each line's height, as a multiple of the font's own line spacing."));
+    QLabel *line_height_label = new QLabel(QStringLiteral("&Line height:"));
+    line_height_label->setBuddy(line_height_box);
+    QHBoxLayout *size_row = new QHBoxLayout;
+    size_row->addWidget(font_size_box);
+    size_row->addSpacing(16);
+    size_row->addWidget(line_height_label);
+    size_row->addWidget(line_height_box);
+    size_row->addStretch(1);
+    font_form->addRow(QStringLiteral("&Size:"), size_row);
+    static_cast<QLabel *>(font_form->labelForField(size_row))->setBuddy(font_size_box);
+    font_page->addStretch(1);
+
+    // The preview: the sample as the editor shows it, with "active" selected on the caret's line. It's an editor
+    // like any other, to click and select in, and anything typed into it goes with the window.
     QGroupBox *preview_group = new QGroupBox(QStringLiteral("Preview"));
     QVBoxLayout *preview_layout = new QVBoxLayout(preview_group);
     TextView *preview = new TextView(QStringLiteral("preview.rs"), QString::fromUtf8(SAMPLE_MAIN), QString(), *current_theme,
                                      editor_settings.font_size, editor_settings.text_appearance);
-    preview->setFocusPolicy(Qt::NoFocus);
-    preview->viewport()->setAttribute(Qt::WA_TransparentForMouseEvents);
-    preview->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    preview->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     preview->setMinimumHeight(170);
     uint32_t word = line_start(*preview, 6) + 8;
     set_selection(*preview, word, word + 6);
     show_settings_in_view(*preview);
     preview_layout->addWidget(preview);
 
-    // The sections, beside the page and the preview.
-    QListWidget *sections = new QListWidget;
-    sections->setAccessibleName(QStringLiteral("Sections"));
-    sections->addItem(QStringLiteral("Appearance"));
-    sections->addItem(QStringLiteral("Text Rendering"));
-    sections->addItem(QStringLiteral("Editor"));
-    for (int row = 0; row < sections->count(); ++row) {
-        QListWidgetItem *item = sections->item(row);
-        item->setSizeHint(QSize(sections->fontMetrics().horizontalAdvance(item->text()) + 16, sections->fontMetrics().height() + 10));
+    // The sidebar: a search field over the tree of pages, groups in bold, on the color of a list.
+    QLineEdit *search = new QLineEdit;
+    search->setPlaceholderText(QStringLiteral("Search settings"));
+    search->setAccessibleName(QStringLiteral("Search settings"));
+    search->setClearButtonEnabled(true);
+    QIcon find_icon = QIcon::fromTheme(QIcon::ThemeIcon::EditFind);
+    if (!find_icon.isNull())
+        search->addAction(find_icon, QLineEdit::LeadingPosition);
+
+    QTreeWidget *page_tree = new QTreeWidget;
+    page_tree->setAccessibleName(QStringLiteral("Settings pages"));
+    page_tree->setHeaderHidden(true);
+    page_tree->setFrameShape(QFrame::NoFrame);
+    page_tree->setUniformRowHeights(true);
+    QSize row_size(0, page_tree->fontMetrics().height() + 12);
+    QTreeWidgetItem *group_item = nullptr;
+    for (int index = 0; index < SETTINGS_PAGE_COUNT; ++index) {
+        const SettingsPage &page = SETTINGS_PAGES[index];
+        QString group = QString::fromLatin1(page.group);
+        if (!group_item || group_item->text(0) != group) {
+            group_item = new QTreeWidgetItem(page_tree, {group});
+            group_item->setFont(0, heading_font);
+            group_item->setSizeHint(0, row_size);
+        }
+        QTreeWidgetItem *item = new QTreeWidgetItem(group_item, {QString::fromLatin1(page.title)});
+        item->setData(0, Qt::UserRole, index);
+        item->setSizeHint(0, row_size);
+        settings->page_items[index] = item;
     }
-    sections->setFixedWidth(sections->sizeHintForColumn(0) + 4 * sections->frameWidth() + 24);
-    sections->setCurrentRow(0);
+    page_tree->expandAll();
+
+    QFrame *sidebar = new QFrame;
+    sidebar->setAutoFillBackground(true);
+    sidebar->setBackgroundRole(QPalette::Base);
+    int sidebar_width = QFontMetrics(heading_font).horizontalAdvance(QStringLiteral("Text Rendering")) + 2 * page_tree->indentation() + 48;
+    sidebar->setFixedWidth(qMax(sidebar_width, 200));
+    QVBoxLayout *search_row = new QVBoxLayout;
+    search_row->setContentsMargins(8, 8, 8, 6);
+    search_row->addWidget(search);
+    QVBoxLayout *sidebar_layout = new QVBoxLayout(sidebar);
+    sidebar_layout->setContentsMargins(0, 0, 0, 0);
+    sidebar_layout->setSpacing(0);
+    sidebar_layout->addLayout(search_row);
+    sidebar_layout->addWidget(page_tree, 1);
+
+    // The page under its name, as "Group › Page", and the preview under both.
+    QLabel *page_heading = new QLabel;
+    QFont page_heading_font = heading_font;
+    page_heading_font.setPointSizeF(heading_font.pointSizeF() + 1);
+    page_heading->setFont(page_heading_font);
     QVBoxLayout *right = new QVBoxLayout;
+    right->setContentsMargins(14, 10, 12, 0);
+    right->addWidget(page_heading);
+    right->addSpacing(4);
     right->addWidget(pages);
     right->addWidget(preview_group, 1);
+
+    QFrame *divider = new QFrame;
+    divider->setFrameShape(QFrame::VLine);
+    divider->setFrameShadow(QFrame::Plain);
+    divider->setForegroundRole(QPalette::Mid);
     QHBoxLayout *body = new QHBoxLayout;
-    body->addWidget(sections);
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(0);
+    body->addWidget(sidebar);
+    body->addWidget(divider);
     body->addLayout(right, 1);
 
     QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply);
     QVBoxLayout *layout = new QVBoxLayout(settings);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
     layout->addLayout(body, 1);
-    layout->addWidget(buttons);
+    QVBoxLayout *button_row = new QVBoxLayout;
+    button_row->setContentsMargins(12, 10, 12, 12);
+    button_row->addWidget(buttons);
+    layout->addLayout(button_row);
 
+    settings->page_tree = page_tree;
+    settings->pages = pages;
+    settings->page_heading = page_heading;
     settings->theme_picker = theme_picker;
+    settings->font_picker = font_picker;
     settings->font_size_box = font_size_box;
+    settings->line_height_box = line_height_box;
     settings->line_numbers_box = line_numbers_box;
     settings->vim_mode_box = vim_mode_box;
     settings->preview = preview;
@@ -1542,9 +1670,12 @@ static void show_settings_window(EditorWindow &window)
     settings->apply_button->setEnabled(false);
 
     // Every control reports to one place, which reads them all.
-    QObject::connect(sections, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
+    QObject::connect(page_tree, &QTreeWidget::currentItemChanged, settings, &SettingsWindow::page_chosen);
+    QObject::connect(search, &QLineEdit::textChanged, settings, &SettingsWindow::search_changed);
     QObject::connect(theme_picker, &QComboBox::currentIndexChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(font_picker, &QFontComboBox::currentFontChanged, settings, &SettingsWindow::controls_changed);
     QObject::connect(font_size_box, &QSpinBox::valueChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(line_height_box, &QDoubleSpinBox::valueChanged, settings, &SettingsWindow::controls_changed);
     for (QSlider *slider : settings->appearance_sliders)
         QObject::connect(slider, &QSlider::valueChanged, settings, &SettingsWindow::controls_changed);
     QObject::connect(line_numbers_box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
@@ -1554,9 +1685,63 @@ static void show_settings_window(EditorWindow &window)
     QObject::connect(buttons, &QDialogButtonBox::rejected, settings, &SettingsWindow::reject);
     QObject::connect(settings->apply_button, &QPushButton::clicked, settings, &SettingsWindow::apply_settings);
 
-    settings->resize(760, 580);
+    page_tree->setCurrentItem(settings->page_items[0]);
+    settings->resize(820, 600);
     settings->show();
-    theme_picker->setFocus();
+    search->setFocus();
+}
+
+// A page chosen in the tree shows with its name. A group shows its first page that the search left.
+void SettingsWindow::page_chosen(QTreeWidgetItem *item)
+{
+    if (!item)
+        return;
+    for (int child = 0; child < item->childCount(); ++child) {
+        if (!item->child(child)->isHidden()) {
+            page_tree->setCurrentItem(item->child(child));
+            return;
+        }
+    }
+    if (item->childCount() > 0)
+        return;
+
+    int index = item->data(0, Qt::UserRole).toInt();
+    pages->setCurrentIndex(index);
+    page_heading->setText(QString::fromLatin1(SETTINGS_PAGES[index].group) + QStringLiteral("  \u203a  ") +
+                          QString::fromLatin1(SETTINGS_PAGES[index].title));
+}
+
+// The tree keeps the pages whose names or words have every word typed, and the groups that keep a page. When the
+// page shown goes, the first one left shows.
+void SettingsWindow::search_changed(const QString &text)
+{
+    QStringList words = text.split(u' ', Qt::SkipEmptyParts);
+    for (int index = 0; index < SETTINGS_PAGE_COUNT; ++index) {
+        const SettingsPage &page = SETTINGS_PAGES[index];
+        QString searched = QString::fromLatin1(page.group) + u' ' + QString::fromLatin1(page.title) + u' ' + QString::fromLatin1(page.keywords);
+        bool found = true;
+        for (const QString &word : words)
+            found = found && searched.contains(word, Qt::CaseInsensitive);
+        page_items[index]->setHidden(!found);
+    }
+
+    QTreeWidgetItem *first_found = nullptr;
+    for (int group = 0; group < page_tree->topLevelItemCount(); ++group) {
+        QTreeWidgetItem *group_item = page_tree->topLevelItem(group);
+        bool has_page = false;
+        for (int child = 0; child < group_item->childCount(); ++child) {
+            if (!group_item->child(child)->isHidden()) {
+                has_page = true;
+                if (!first_found)
+                    first_found = group_item->child(child);
+            }
+        }
+        group_item->setHidden(!has_page);
+    }
+
+    QTreeWidgetItem *current = page_tree->currentItem();
+    if (first_found && (!current || current->isHidden()))
+        page_tree->setCurrentItem(first_found);
 }
 
 // The settings become what the controls say, the preview shows them now, and every window a moment later.
@@ -1565,7 +1750,14 @@ void SettingsWindow::controls_changed()
     int theme = theme_picker->currentData().toInt();
     if (theme >= 0)
         current_theme = &themes[theme];
+    // The font is the kept one until another family is chosen.
+    QString family = font_picker->currentFont().family();
+    if (family == kept_font_family)
+        editor_settings.font_name = kept_settings.font_name;
+    else
+        editor_settings.font_name = family == default_code_font().family() ? std::string() : family.toStdString();
     editor_settings.font_size = font_size_box->value();
+    editor_settings.line_height = int(std::lround(line_height_box->value() * 100));
     for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
         int value = appearance_sliders[index]->value();
         editor_settings.text_appearance.*APPEARANCE_CONTROLS[index].value = value;
@@ -1579,7 +1771,8 @@ void SettingsWindow::controls_changed()
         show_timer = startTimer(40);
 
     // Apply has something to do while the settings differ from the kept ones.
-    bool changed = current_theme != kept_theme || editor_settings.font_size != kept_settings.font_size ||
+    bool changed = current_theme != kept_theme || editor_settings.font_name != kept_settings.font_name ||
+                   editor_settings.font_size != kept_settings.font_size || editor_settings.line_height != kept_settings.line_height ||
                    editor_settings.show_line_numbers != kept_settings.show_line_numbers || editor_settings.vim_mode != kept_settings.vim_mode;
     for (const AppearanceControl &control : APPEARANCE_CONTROLS)
         changed = changed || editor_settings.text_appearance.*control.value != kept_settings.text_appearance.*control.value;
@@ -1617,6 +1810,7 @@ void SettingsWindow::apply_settings()
     save_settings();
     kept_settings = editor_settings;
     kept_theme = current_theme;
+    kept_font_family = font_picker->currentFont().family();
     apply_button->setEnabled(false);
 }
 
@@ -1792,6 +1986,7 @@ static void load_editor_settings()
 
     current_theme = &find_theme(editor_settings.theme_name);
     editor_settings.font_size = std::clamp(editor_settings.font_size, MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
+    editor_settings.line_height = std::clamp(editor_settings.line_height, MINIMUM_LINE_HEIGHT, MAXIMUM_LINE_HEIGHT);
     for (const AppearanceControl &control : APPEARANCE_CONTROLS) {
         int &value = editor_settings.text_appearance.*control.value;
         value = std::clamp(value, control.minimum, control.maximum);

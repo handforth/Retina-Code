@@ -18,7 +18,9 @@ struct TextAppearance {
 
 struct EditorSettings {
     std::string theme_name;               // empty for the frontend's default theme
+    std::string font_name;                // the editor font's family, or empty for the frontend's default
     int font_size = 12;                   // in logical pixels, which are points on macOS
+    int line_height = 100;                // a line's height, in percent of the font's own line spacing
     bool show_line_numbers = true;
     bool vim_mode = false;
     TextAppearance text_appearance;

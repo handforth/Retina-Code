@@ -212,6 +212,7 @@ public:
     const Theme *theme;
     TextAppearance appearance;
     QFont code_font;
+    int extra_line_height;        // pixels each line's row has beyond its text, from the line height setting, half above
     QTextOption text_option;
     QTextCharFormat code_formats[size_t(Ink::Count)];
     QTextCharFormat non_code_formats[size_t(Ink::Count)];
@@ -446,8 +447,9 @@ static void find_ink_ranges(TextView &view, uint32_t line, std::u16string_view u
 //
 
 // Fills a layout with a line: its text, its syntax colors or the input method's formats, and one QTextLine placed at
-// the document margin.
-static void lay_out_line(TextView &view, uint32_t line, QTextLayout &layout)
+// the document margin, half the extra line height down. With hides_text every format's text is transparent, for a
+// layout that draws only backgrounds.
+static void lay_out_line(TextView &view, uint32_t line, QTextLayout &layout, bool hides_text = false)
 {
     std::u16string_view units = line_text(view.text, line);
     QString shown = qstring_of(units);
@@ -475,6 +477,10 @@ static void lay_out_line(TextView &view, uint32_t line, QTextLayout &layout)
             length += preedit_length;
         formats.append({start, length, *range.format});
     }
+    if (hides_text) {
+        for (QTextLayout::FormatRange &range : formats)
+            range.format.setForeground(Qt::transparent);
+    }
     layout.setFormats(formats);
 
     qreal available = (view.layout_width <= 0 ? qreal(INT_MAX) : view.layout_width) - 2 * DOCUMENT_MARGIN;
@@ -482,7 +488,7 @@ static void lay_out_line(TextView &view, uint32_t line, QTextLayout &layout)
     QTextLine text_line = layout.createLine();
     text_line.setLeadingIncluded(true);
     text_line.setLineWidth(available);
-    text_line.setPosition(QPointF(DOCUMENT_MARGIN, 0));
+    text_line.setPosition(QPointF(DOCUMENT_MARGIN, view.extra_line_height / 2));
     layout.endLayout();
 }
 
@@ -495,7 +501,7 @@ static void note_line_laid_out(TextView &view, uint32_t line, const QTextLayout 
 {
     LineSize &size = view.line_sizes[line];
     size.generation = view.layout_generation;
-    size.height = int32_t(layout.boundingRect().bottom());
+    size.height = int32_t(layout.boundingRect().bottom()) + view.extra_line_height - view.extra_line_height / 2;
     size.width = float(layout.lineAt(0).naturalTextWidth());
 
     qreal width = size.width + 2 * DOCUMENT_MARGIN;
@@ -809,12 +815,12 @@ static uint32_t hit_test(TextView &view, QPointF point)
     QTextLine text_line = layout.lineAt(0);
     QRectF rect = text_line.naturalTextRect();
 
-    // Above the line is its start, below it its end.
+    // Above the line is its start, below it its end. The extra line height above and below the text is the line's.
     qreal y = point.y() - offset;
     int column = 0;
-    if (rect.bottom() <= y)
+    if (rect.bottom() + view.extra_line_height - view.extra_line_height / 2 <= y)
         column = text_line.textStart() + text_line.textLength();
-    else if (rect.top() <= y)
+    else if (rect.top() - view.extra_line_height / 2 <= y)
         column = text_line.xToCursor(point.x(), view.overwrite ? QTextLine::CursorOnCharacter : QTextLine::CursorBetweenCharacters);
 
     return line_start(view, line) + uint32_t(column);
@@ -4077,7 +4083,8 @@ static void paint_text(TextView &view, QPaintEvent *event)
             int start = int(line_start(view, line)), end = int(line_end(view, line));
             bool draw_caret = caret_position >= start && caret_position <= end;
             bool caret_as_block = draw_caret && block_caret && caret_position != end;
-            layout.draw(&painter, offset, line_selections(view, line, caret_as_block, vim_selected, matches), dirty);
+            QList<QTextLayout::FormatRange> selections = line_selections(view, line, caret_as_block, vim_selected, matches);
+            layout.draw(&painter, offset, selections, dirty);
 
             // Lines don't wrap, so each layout is one line.
             QTextLine text_line = layout.lineAt(0);
@@ -4097,6 +4104,31 @@ static void paint_text(TextView &view, QPaintEvent *event)
                 const Cursor &cursor = view.cursors[index];
                 if (!cursor.primary && cursor.head >= uint32_t(start) && cursor.head <= uint32_t(end))
                     painter.fillRect(line_caret_rect(text_line, int(cursor.head) - start, offset, pixel_ratio), view.palette().text());
+            }
+
+            // With extra line height, the backgrounds Qt drew in the text's band reach the bands above and below it,
+            // as the current line's does: the line, laid out again with its text transparent, is drawn shifted into
+            // each band and clipped to it, so only the backgrounds show, shaped as in the text's band. A block caret
+            // stays the text's height.
+            if (view.extra_line_height > 0 && caret_as_block)
+                selections.removeLast();
+            if (view.extra_line_height > 0 && !selections.empty()) {
+                QTextLayout band_layout(QString(), view.code_font, view.viewport());
+                lay_out_line(view, line, band_layout, true);
+                for (QTextLayout::FormatRange &range : selections)
+                    range.format.setForeground(Qt::transparent);
+                int above = view.extra_line_height / 2, below = view.extra_line_height - above;
+                qreal text_bottom = offset.y() + view.line_sizes[line].height - below;
+                painter.save();
+                painter.setPen(QPen(Qt::transparent));
+                painter.setClipRect(QRectF(0, offset.y(), viewport.width(), above), Qt::IntersectClip);
+                band_layout.draw(&painter, offset - QPointF(0, above), selections);
+                painter.restore();
+                painter.save();
+                painter.setPen(QPen(Qt::transparent));
+                painter.setClipRect(QRectF(0, text_bottom, viewport.width(), below), Qt::IntersectClip);
+                band_layout.draw(&painter, offset + QPointF(0, below), selections);
+                painter.restore();
             }
         }
 
@@ -4136,8 +4168,8 @@ void TextViewGutter::paintEvent(QPaintEvent *event)
         painter.setFont(view.code_font);
     }
 
-    // Each line's number sits on its text's baseline, the font's ascent below the line's top, ending 8 px before the
-    // divider. The current line's row is the line's own height, without the bottom margin the last line's block holds.
+    // Each line's number sits on its text's baseline, the font's ascent below the top of its text, ending 8 px before
+    // the divider. The current line's row is the line's own height, without the bottom margin the last line's block holds.
     QFontMetricsF metrics(view.code_font);
     uint32_t active = caret_line(view);
     qreal top = content_offset(view).y();
@@ -4149,7 +4181,8 @@ void TextViewGutter::paintEvent(QPaintEvent *event)
             if (numbers) {
                 QString number = QString::number(line + 1);
                 painter.setPen(editor_color(view, line == active ? view.theme->activeNumber : view.theme->lineNumber));
-                painter.drawText(QPointF(row_width - 8 - metrics.horizontalAdvance(number), top + metrics.ascent()), number);
+                qreal baseline = top + view.extra_line_height / 2 + metrics.ascent();
+                painter.drawText(QPointF(row_width - 8 - metrics.horizontalAdvance(number), baseline), number);
             }
         }
         top += height;
@@ -4219,21 +4252,33 @@ static void apply_appearance(TextView &view, const Theme &theme, const TextAppea
 }
 
 // The editor's font: Consolas on Windows, with only vertical hinting so small sizes keep their fractional advances.
-static void apply_font_size(TextView &view, int pixels)
+// The editor font when the settings name none: Consolas on Windows, the system's monospaced font elsewhere.
+static QFont default_code_font()
 {
-    if (view.code_font.pixelSize() == pixels)
-        return;
-
-    dismiss_completion(view);
     QFont code = QFontDatabase::systemFont(QFontDatabase::FixedFont);
 #ifdef Q_OS_WIN
     code.setFamily(QStringLiteral("Consolas"));
     code.setHintingPreference(QFont::PreferVerticalHinting);
 #endif
+    return code;
+}
+
+// The editor font: the family named, or the default one when it's empty, at a size in pixels, with each line
+// line_height percent of the font's line spacing tall.
+static void apply_font(TextView &view, const QString &family, int pixels, int line_height)
+{
+    QFont code = default_code_font();
+    if (!family.isEmpty())
+        code.setFamily(family);
     code.setStyleHint(QFont::Monospace);
     code.setPixelSize(pixels);
+    int extra = qRound(QFontMetricsF(code).lineSpacing() * (line_height - 100) / 100);
+    if (code == view.code_font && extra == view.extra_line_height)
+        return;
 
+    dismiss_completion(view);
     view.code_font = code;
+    view.extra_line_height = extra;
     view.setFont(code);
     view.text_option = QTextOption();
     view.text_option.setWrapMode(QTextOption::NoWrap);
@@ -4655,6 +4700,7 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
     draft_number = 0;
     draft_text_version = 0;
     file_missing = false;
+    extra_line_height = 0;
 
     gutter = new TextViewGutter(this);
     show_line_numbers = true;
@@ -4680,7 +4726,7 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
     adjust_scrollbars(*this);
 
     indentation = DetectTypingIndentation(typing_source(*this));
-    apply_font_size(*this, font_size);
+    apply_font(*this, QString(), font_size, 100);
     build_formats(*this);
 
     // The highlighter's first pass started with a QTextCursor on the first line, which laid it out in the editor's
