@@ -540,6 +540,14 @@ static QToolButton *make_find_option(EditorWindow &window, const char *text, con
 
 // The bar sits at the top right of the editor, left of where its scroll bar goes, so it stays put whether the tab has
 // one or not.
+// How far down the find bar reaches over the view's text, in pixels from the text's top, or 0 when it's hidden.
+static int find_bar_cover(const EditorWindow &window, const TextView &view)
+{
+    if (!window.find_bar || !window.find_bar->isVisible())
+        return 0;
+    return window.find_bar->geometry().bottom() + 1 - view.viewport()->mapTo(window.tabs, QPoint(0, 0)).y();
+}
+
 static void place_find_bar(EditorWindow &window)
 {
     QWidget *page = window.tabs->currentWidget();
@@ -676,7 +684,8 @@ static void find_match(EditorWindow &window, bool backwards)
     }
 
     if (window.find_expression.isValid())
-        select_match(*view, window.find_expression, backwards ? selection_start(*view) : selection_end(*view), backwards);
+        select_match(*view, window.find_expression, backwards ? selection_start(*view) : selection_end(*view), backwards,
+                     find_bar_cover(window, *view));
 }
 
 // Replace: the selection when it's a match, then the next match.
@@ -687,7 +696,7 @@ static void replace_match(EditorWindow &window)
         return;
 
     replace_selected_match(*view, window.find_expression, view_of(window.replace_field->text()), window.regular_expression_button->isChecked());
-    select_match(*view, window.find_expression, selection_end(*view), false);
+    select_match(*view, window.find_expression, selection_end(*view), false, find_bar_cover(window, *view));
 }
 
 // A view takes up the settings as they are now: a tab as it's shown, and the settings window's preview.
@@ -2681,7 +2690,7 @@ void EditorWindow::find_query_changed()
 
     TextView *view = active_view(*this);
     if (view && has_find_search(*this))
-        select_match(*view, find_expression, selection_start(*view), false);
+        select_match(*view, find_expression, selection_start(*view), false, find_bar_cover(*this, *view));
     show_find_matches(*this);
 }
 

@@ -2851,7 +2851,35 @@ static bool find_match_between(TextView &view, const QRegularExpression &express
 // Selects the first match that starts at or after from, or going backward the last one that starts before it, going
 // around the end of the text. Backward looks in the 64 K units before from first, so it doesn't walk the whole text
 // for a match close by. Says whether a match is selected.
-static bool select_match(TextView &view, const QRegularExpression &expression, uint32_t from, bool backwards)
+// Shows a match the find bar is going to, as Visual Studio Code does. A match whose line is in view, below the top
+// covered_top pixels the find bar hides, and whose text is in view sideways, stays where it is, so stepping through
+// matches on screen doesn't move the text. Otherwise its line goes to the middle of the view, as near as whole lines
+// and the ends of the text allow, and a match out of view sideways comes to the middle sideways, or to the left edge
+// when it's wider than the view.
+static void reveal_match(TextView &view, uint32_t start, uint32_t end, int covered_top)
+{
+    // A line not measured yet is measured first, so the sideways scroll range reaches it.
+    uint32_t line = line_of_offset(view.text, start);
+    lay_out_if_needed(view, line);
+    uint32_t first = line_start(view, line);
+    uint32_t last = std::min(end, line_end(view, line));
+    QTextLayout layout(QString(), view.code_font, view.viewport());
+    lay_out_line(view, line, layout);
+    QTextLine text_line = layout.lineAt(0);
+    QPointF offset = content_offset(view);
+    qreal top = offset.y() + line_top(view, line) + text_line.y();
+    QRect visible = view.viewport()->rect();
+    if (top < covered_top || top + text_line.height() > visible.bottom() + 1)
+        ensure_visible(view, start, true, true);
+
+    qreal left = text_line.cursorToX(int(start - first)), right = text_line.cursorToX(int(last - first));
+    if (offset.x() + left < visible.left() || offset.x() + right > visible.right() + 1) {
+        qreal middle = right - left < visible.width() ? (left + right - visible.width()) / 2 : left - DOCUMENT_MARGIN;
+        view.horizontalScrollBar()->setValue(int(std::round(middle)));
+    }
+}
+
+static bool select_match(TextView &view, const QRegularExpression &expression, uint32_t from, bool backwards, int covered_top)
 {
     qsizetype size = qsizetype(text_length(view)), start = 0, end = 0;
     bool is_found;
@@ -2865,8 +2893,14 @@ static bool select_match(TextView &view, const QRegularExpression &expression, u
                    find_match_between(view, expression, from, size + 1, true, start, end);
     }
 
-    if (is_found)
-        set_selection(view, uint32_t(start), uint32_t(end));
+    // The match is shown before it's selected, since selecting brings the caret into view by itself, only just.
+    if (is_found) {
+        reveal_match(view, uint32_t(start), uint32_t(end), covered_top);
+        view.anchor = uint32_t(start);
+        view.caret = uint32_t(end);
+        view.caret_x = -1;
+        caret_moved(view);
+    }
     return is_found;
 }
 
