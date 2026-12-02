@@ -10,8 +10,6 @@
 #include <QDoubleSpinBox>
 #include <QDir>
 #include <QDropEvent>
-#include <QElapsedTimer>
-#include <QBasicTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -410,20 +408,12 @@ enum DropTarget {
     DROP_NONE, DROP_TAB_BAR, DROP_INTO_GROUP, DROP_LEFT, DROP_RIGHT, DROP_UP, DROP_DOWN, DROP_NEW_WINDOW,
 };
 
-// The drop indicator, over the whole window and transparent to the mouse: a tinted rectangle over the group or half
-// of the group a tab would go to, or a bar between tabs. It slides to a new place over 70 ms, as Visual Studio Code's
-// does.
-static const int DROP_SLIDE_MILLISECONDS = 70;
-
+// The drop indicator, a child of the window transparent to the mouse, placed where a dragged tab would go: tinted over
+// the group or half of the group, or a solid bar between tabs. Moving it redraws only where it was and where it goes.
 struct DropOverlay : QWidget {
-    QRect from, to;          // where the slide started and where it ends, in the window
-    QRect drawn;             // where it was last drawn
     bool is_bar = false;
-    QElapsedTimer clock;
-    QBasicTimer frame_timer;
 
     void paintEvent(QPaintEvent *event) override;
-    void timerEvent(QTimerEvent *event) override;
 };
 
 struct EditorWindow;
@@ -3227,31 +3217,13 @@ static QRect rect_in_window(const QWidget *widget, const EditorWindow &window)
     return QRect(widget->mapTo(&window, QPoint(0, 0)), widget->size());
 }
 
-// Where the drop indicator is now on its slide from one place to the next.
-static QRect sliding_rect(const DropOverlay &overlay)
-{
-    qreal done = std::min(qreal(1), overlay.clock.elapsed() / qreal(DROP_SLIDE_MILLISECONDS));
-    QRect from = overlay.from, to = overlay.to;
-    QPoint top_left(from.left() + qRound((to.left() - from.left()) * done), from.top() + qRound((to.top() - from.top()) * done));
-    QPoint bottom_right(from.right() + qRound((to.right() - from.right()) * done), from.bottom() + qRound((to.bottom() - from.bottom()) * done));
-    return QRect(top_left, bottom_right);
-}
-
 void DropOverlay::paintEvent(QPaintEvent *)
 {
     QColor color = palette().color(QPalette::Highlight);
     if (!is_bar)
         color.setAlpha(100);
-    drawn = sliding_rect(*this);
     QPainter painter(this);
-    painter.fillRect(drawn, color);
-}
-
-void DropOverlay::timerEvent(QTimerEvent *)
-{
-    if (clock.elapsed() >= DROP_SLIDE_MILLISECONDS)
-        frame_timer.stop();
-    update(drawn.united(sliding_rect(*this)));
+    painter.fillRect(rect(), color);
 }
 
 static void hide_drop_indicator()
@@ -3259,12 +3231,11 @@ static void hide_drop_indicator()
     if (!tab_drag.overlay_window)
         return;
 
-    tab_drag.overlay_window->drop_overlay->frame_timer.stop();
     tab_drag.overlay_window->drop_overlay->hide();
     tab_drag.overlay_window = nullptr;
 }
 
-// Shows the drop indicator at a place in a window: where it appears first, and sliding there from where it was after.
+// Shows the drop indicator at a place in a window, at once.
 static void show_drop_indicator(EditorWindow &window, QRect place, bool is_bar)
 {
     if (tab_drag.overlay_window != &window)
@@ -3279,25 +3250,15 @@ static void show_drop_indicator(EditorWindow &window, QRect place, bool is_bar)
         window.drop_overlay = overlay;
     }
 
-    if (!overlay->isVisible() || overlay->is_bar != is_bar) {
-        overlay->setGeometry(window.rect());
-        overlay->from = place;
-        overlay->to = place;
-        overlay->drawn = place;
+    if (overlay->is_bar != is_bar) {
         overlay->is_bar = is_bar;
+        overlay->update();
+    }
+    overlay->setGeometry(place);
+    if (!overlay->isVisible()) {
         overlay->show();
         overlay->raise();
-        overlay->update();
-        return;
     }
-    if (overlay->to == place)
-        return;
-
-    overlay->from = overlay->drawn;
-    overlay->to = place;
-    overlay->clock.start();
-    overlay->frame_timer.start(16, overlay);
-    overlay->update(overlay->drawn.united(place));
 }
 
 // The target under the cursor, shown by the indicator. Dropping a tab where it is, next to itself in its bar or into
