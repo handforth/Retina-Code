@@ -26,7 +26,18 @@
 
 int main(int argc, char **argv)
 {
-    QApplication app(argc, argv);
+    // On Windows, Qt uses GDI's font database. Qt's DirectWrite one opens every system font the first time text needs
+    // a font the editor's lacks, as for an emoji or Japanese, which costs about 23 MB that stay; GDI's finds them for
+    // about 2 MB. The editor font asks for vertical hinting, so its text is drawn with DirectWrite either way. The
+    // option goes on the command line rather than in QT_QPA_PLATFORM, which programs the run pane starts would get.
+    std::vector<char *> arguments(argv, argv + argc);
+#ifdef Q_OS_WIN
+    char platform_option[] = "-platform", platform[] = "windows:fontengine=gdi";
+    arguments.insert(arguments.begin() + 1, {platform_option, platform});
+#endif
+    int argument_count = int(arguments.size());
+    arguments.push_back(nullptr);
+    QApplication app(argument_count, arguments.data());
     app.setApplicationName(QStringLiteral("Retina Code"));
     use_dark_widgets(app);
 
