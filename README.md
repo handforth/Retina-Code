@@ -1,7 +1,17 @@
-# Retina-Code
-A code editor for Mac, with nostalgic LCD font rendering of the 2013 MacBook era
+<h1>
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<img src="https://github.com/user-attachments/assets/9c477389-9086-42c9-a3b7-1515ad734e76" alt="" width="32" /><br />
+  Retina-Code<br />
+  <a href="https://github.com/sackboy19/Retina-Code/stargazers"><img src="https://img.shields.io/github/stars/sackboy19/Retina-Code?style=flat&amp;label=%E2%98%85%20Stars&amp;labelColor=24292f&amp;color=67b717" alt="GitHub stars" /></a>
+  <a href="https://github.com/sackboy19/Retina-Code/releases/latest"><img src="https://img.shields.io/github/v/release/sackboy19/Retina-Code?style=flat&amp;logo=apple&amp;logoColor=white&amp;label=macOS&amp;labelColor=24292f&amp;color=67b717" alt="Latest Mac release" /></a>
+  <img src="https://img.shields.io/badge/Windows-not%20yet-484f58?style=flat&amp;labelColor=24292f&amp;logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMGg3djdIMHpNOSAwaDd2N0g5ek0wIDloN3Y3SDB6TTkgOWg3djdIOXoiLz48L3N2Zz4%3D" alt="Windows not yet" />
+<img src="https://img.shields.io/badge/Linux-not%20yet-484f58?style=flat&amp;labelColor=24292f&amp;logo=linux&amp;logoColor=white" alt="Linux not yet" />
+</h1>
 
-## 50+ languages supported
+
+A code editor for Mac, with nostalgic LCD font rendering of the 2013 MacBook era.
+
+
+## 50+ languages
 <img width="631" height="476" alt="image" src="https://github.com/user-attachments/assets/58f03a94-316d-433f-a5c5-8b76617abe5d" />
 
 ## Vim mode
@@ -57,6 +67,8 @@ The editor code shared by both frontends lives in `source/`. Each platform layer
 If macOS blocks the first launch, go to System Settings -> Privacy & Security and choose Open Anyway
 
 Report any issues you have, bugs, or feature requests please! :D
+
+NOTE: (Windows/Linux support coming soon with QT6 version)
 
 ## Disclaimers
 All theme credits and licenses are in THEME_CREDITS.txt.
