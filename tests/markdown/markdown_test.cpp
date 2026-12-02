@@ -545,16 +545,23 @@ static void read_commonmark_spec(const std::string &json, std::vector<SpecExampl
     }
 }
 
-// The GitHub spec's examples marked as an extension's. Its '→' stands for a tab.
-static void read_github_spec(const std::string &text, std::vector<SpecExample> &examples)
+// The GitHub spec's examples marked as an extension's. Its '→' stands for a tab. A checkout that turned its line
+// endings into CR LF gets them back.
+static void read_github_spec(std::string text, std::vector<SpecExample> &examples)
 {
+    size_t kept = 0;
+    for (size_t index = 0; index < text.size(); ++index) {
+        if (text[index] != '\r')
+            text[kept++] = text[index];
+    }
+    text.resize(kept);
+
     const std::string FENCE = "````````````````````````````````";
     const std::string ARROW = "\xE2\x86\x92";
     size_t at = 0;
     int number = 0;
     std::string section;
     while (true) {
-        size_t heading = text.rfind("\n## ", at);
         size_t start = text.find(FENCE + " example", at);
         if (start == std::string::npos)
             break;
@@ -562,9 +569,10 @@ static void read_github_spec(const std::string &text, std::vector<SpecExample> &
         size_t line_end = text.find('\n', start);
         std::string kind = text.substr(start + FENCE.size() + 8, line_end - start - FENCE.size() - 8);
         size_t dot = text.find("\n.\n", line_end);
-        size_t close = text.find("\n" + FENCE, dot);
+        size_t close = dot == std::string::npos ? std::string::npos : text.find("\n" + FENCE, dot);
+        if (close == std::string::npos)
+            break;
         size_t section_start = text.rfind("\n## ", start);
-        (void)heading;
         if (section_start != std::string::npos)
             section = text.substr(section_start + 4, text.find('\n', section_start + 1) - section_start - 4);
         if (kind.size() > 1) {
