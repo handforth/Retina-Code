@@ -10,6 +10,8 @@
 #include <QDoubleSpinBox>
 #include <QDir>
 #include <QDropEvent>
+#include <QElapsedTimer>
+#include <QBasicTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -32,6 +34,7 @@
 #include <QSaveFile>
 #include <QSlider>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardItemModel>
 #include <QStandardPaths>
@@ -82,6 +85,8 @@ static const QTabBar *document_tab_bar(const QWidget *widget)
 
     return nullptr;
 }
+
+static bool is_active_group_tab_bar(const QTabBar *bar);
 
 // The × every close button draws, a tab's and a title bar's, around its center: one filled shape, so both strokes
 // have the same coverage where they cross.
@@ -148,7 +153,7 @@ struct ApplicationStyle : QProxyStyle {
     }
 
     // A tab is a faint tint over the window's color, stronger when hovered and stronger still when current, with
-    // hairline edges and the highlight color along the bottom of the current one.
+    // hairline edges, and the highlight color along the bottom of the active group's current tab.
     void drawControl(ControlElement element, const QStyleOption *option, QPainter *painter, const QWidget *widget) const override
     {
         if (element != CE_TabBarTabShape || !document_tab_bar(widget)) {
@@ -168,7 +173,7 @@ struct ApplicationStyle : QProxyStyle {
         tint.setAlpha(22);
         painter->fillRect(QRect(tab.right(), tab.top(), 1, tab.height()), tint);
         painter->fillRect(QRect(tab.left(), tab.bottom(), tab.width(), 1), tint);
-        if (selected)
+        if (selected && is_active_group_tab_bar(document_tab_bar(widget)))
             painter->fillRect(QRect(tab.left(), tab.bottom() - 1, tab.width() - 1, 2), option->palette.brush(QPalette::Highlight));
     }
 
@@ -369,7 +374,7 @@ enum Command {
     COMMAND_CURSOR_ABOVE, COMMAND_CURSOR_BELOW, COMMAND_CURSORS_TO_LINE_ENDS, COMMAND_NEXT_OCCURRENCE, COMMAND_ALL_OCCURRENCES,
     COMMAND_UNDO_CURSORS,
     COMMAND_ZOOM_IN, COMMAND_ZOOM_OUT, COMMAND_RESET_ZOOM, COMMAND_OUTPUT,
-    COMMAND_LINE_NUMBERS, COMMAND_VIM_MODE,
+    COMMAND_LINE_NUMBERS, COMMAND_VIM_MODE, COMMAND_SPLIT_RIGHT, COMMAND_SPLIT_DOWN,
 };
 
 // The settings every window shows, and the file that keeps them. current_theme is the theme the settings name. A
@@ -378,8 +383,79 @@ static EditorSettings editor_settings;
 static const Theme *current_theme;
 static fs::path settings_path;
 
+// A group of tabs: a tab bar over the current tab's view, as Visual Studio Code's editor groups are. A window's
+// groups are the leaves of a tree of splitters, and each tab's view is a page of one group. A group stays in its
+// window; tabs move between groups and windows.
+struct TabGroup : QTabWidget {
+    void tab_changed();
+    void tab_close_requested(int index);
+    bool eventFilter(QObject *object, QEvent *event) override;
+};
+
+// A splitter between groups, whose divider is a hairline in a band wide enough to grab. Double-clicking a divider
+// gives the splitter's groups equal room.
+struct GroupSplitterHandle : QSplitterHandle {
+    GroupSplitterHandle(Qt::Orientation orientation, QSplitter *parent) : QSplitterHandle(orientation, parent) {}
+    void paintEvent(QPaintEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
+};
+
+struct GroupSplitter : QSplitter {
+    QSplitterHandle *createHandle() override { return new GroupSplitterHandle(orientation(), this); }
+};
+
+// Where a dragged tab goes when the button comes up: nowhere, into a tab bar at a place, into a group, into a new
+// group on a side of one, or into a new window.
+enum DropTarget {
+    DROP_NONE, DROP_TAB_BAR, DROP_INTO_GROUP, DROP_LEFT, DROP_RIGHT, DROP_UP, DROP_DOWN, DROP_NEW_WINDOW,
+};
+
+// The drop indicator, over the whole window and transparent to the mouse: a tinted rectangle over the group or half
+// of the group a tab would go to, or a bar between tabs. It slides to a new place over 70 ms, as Visual Studio Code's
+// does.
+static const int DROP_SLIDE_MILLISECONDS = 70;
+
+struct DropOverlay : QWidget {
+    QRect from, to;          // where the slide started and where it ends, in the window
+    QRect drawn;             // where it was last drawn
+    bool is_bar = false;
+    QElapsedTimer clock;
+    QBasicTimer frame_timer;
+
+    void paintEvent(QPaintEvent *event) override;
+    void timerEvent(QTimerEvent *event) override;
+};
+
+struct EditorWindow;
+
+// The dragged tab's picture hangs this many pixels right of and below the cursor, as the system's drag pictures do.
+// It mustn't be under the cursor's point: Qt's topLevelAt on Windows finds windows that are transparent to input.
+static const int GHOST_OFFSET = 4;
+
+// A tab being dragged, from the press on it until the button comes up. There's one mouse, so one drag at a time.
+// The bar that was pressed keeps the mouse until the release, even outside the window, and the keyboard while
+// dragging, so Escape cancels.
+struct TabDragState {
+    TextView *view = nullptr;    // the tab pressed, or null
+    QPoint press_position;       // on the screen
+    QPoint grab_offset;          // where in the tab it was pressed
+    bool is_dragging = false;    // moved far enough from the press to be a drag
+    QLabel *ghost = nullptr;     // the tab's picture by the cursor while dragging
+    DropTarget target = DROP_NONE;
+    TabGroup *target_group = nullptr;
+    int target_index = 0;        // for DROP_TAB_BAR, the place in the bar
+    EditorWindow *overlay_window = nullptr;    // the window showing the drop indicator
+};
+
+static TabDragState tab_drag;
+
 struct EditorWindow : QMainWindow {
-    QTabWidget *tabs = nullptr;
+    // The central widget is the root of the groups' tree, which is never removed. Under it, a splitter always has
+    // two or more children and the other orientation from its parent's. The active group is the one the menus, the
+    // status bar and the find bar work on: the last one with focus.
+    GroupSplitter *root_splitter = nullptr;
+    TabGroup *active_group = nullptr;
+    DropOverlay *drop_overlay = nullptr;     // made for the first tab dragged over the window
     QLabel *position_label = nullptr;
     QComboBox *language_picker = nullptr;
     QLabel *encoding_label = nullptr;
@@ -422,8 +498,7 @@ struct EditorWindow : QMainWindow {
 
     // What the window's widgets tell it.
     void command_chosen(QAction *action);
-    void tab_changed();
-    void tab_close_requested(int index);
+    void focus_changed(QWidget *old, QWidget *now);
     void language_chosen(int row);
     void open_dropped_files();
     void run_vim_action();
@@ -447,7 +522,38 @@ static fs::path fs_path(const QString &path)
 
 static TextView *active_view(const EditorWindow &window)
 {
-    return static_cast<TextView *>(window.tabs->currentWidget());
+    return static_cast<TextView *>(window.active_group->currentWidget());
+}
+
+static EditorWindow &window_of(const QWidget *widget)
+{
+    return *static_cast<EditorWindow *>(widget->window());
+}
+
+// The group a tab's view is a page of. QTabWidget keeps its pages in a stacked widget, its child.
+static TabGroup *group_of(const TextView *view)
+{
+    return static_cast<TabGroup *>(view->parentWidget()->parentWidget());
+}
+
+// A window's groups in the order they're on screen, left to right and top to bottom, added to groups.
+static void collect_groups(const QSplitter *splitter, std::vector<TabGroup *> &groups)
+{
+    for (int index = 0; index < splitter->count(); ++index) {
+        QWidget *child = splitter->widget(index);
+        TabGroup *group = dynamic_cast<TabGroup *>(child);
+        if (group)
+            groups.push_back(group);
+        else
+            collect_groups(static_cast<QSplitter *>(child), groups);
+    }
+}
+
+// The style draws the current tab's highlight only in the active group, so the group the keys go to shows.
+static bool is_active_group_tab_bar(const QTabBar *bar)
+{
+    EditorWindow *window = dynamic_cast<EditorWindow *>(bar->window());
+    return !window || window->active_group == bar->parentWidget();
 }
 
 static QString tab_label(const TextView &view)
@@ -463,6 +569,16 @@ static QString tab_label(const TextView &view)
 static QString saved_path(const TextView &view)
 {
     return view.file_path.isEmpty() ? QString() : QString::fromUtf8(view.language_path);
+}
+
+// The tab's label and tool tip, the file's path or the tab's name, after its name, file or saved state changed.
+static void update_tab_label(TextView &view)
+{
+    TabGroup *group = group_of(&view);
+    int index = group->indexOf(&view);
+    QString path = saved_path(view);
+    group->setTabText(index, tab_label(view));
+    group->setTabToolTip(index, path.isEmpty() ? view.name : QDir::toNativeSeparators(path));
 }
 
 // The text as it's saved: UTF-8, with the file's own line endings.
@@ -562,9 +678,20 @@ static void update_find_count(EditorWindow &window)
         label->setText(window.counted_matches == 1 ? QStringLiteral("1 result") : QStringLiteral("%1 results").arg(count));
 }
 
-// The current tab highlights the bar's matches while it has a search, and the count follows.
+// The active group's current tab highlights the bar's matches while it has a search, and the count follows. The
+// other groups' tabs, which also show, highlight none.
 static void show_find_matches(EditorWindow &window)
 {
+    std::vector<TabGroup *> groups;
+    collect_groups(window.root_splitter, groups);
+    for (TabGroup *group : groups) {
+        TextView *shown = static_cast<TextView *>(group->currentWidget());
+        if (shown && group != window.active_group && shown->find_expression) {
+            shown->find_expression = nullptr;
+            shown->viewport()->update();
+        }
+    }
+
     TextView *view = active_view(window);
     if (!view)
         return;
@@ -598,23 +725,36 @@ static QToolButton *make_find_option(EditorWindow &window, const char *text, con
     return button;
 }
 
-// The bar sits at the top right of the editor, left of where its scroll bar goes, so it stays put whether the tab has
-// one or not.
 // How far down the find bar reaches over the view's text, in pixels from the text's top, or 0 when it's hidden.
 static int find_bar_cover(const EditorWindow &window, const TextView &view)
 {
     if (!window.find_bar || !window.find_bar->isVisible())
         return 0;
-    return window.find_bar->geometry().bottom() + 1 - view.viewport()->mapTo(window.tabs, QPoint(0, 0)).y();
+    return window.find_bar->geometry().bottom() + 1 - view.viewport()->mapTo(&window, QPoint(0, 0)).y();
 }
 
+// The bar sits at the top right of the active group's tab, left of where its scroll bar goes, so it stays put whether
+// the tab has one or not.
 static void place_find_bar(EditorWindow &window)
 {
-    QWidget *page = window.tabs->currentWidget();
-    QRect area = page ? QRect(page->mapTo(window.tabs, QPoint(0, 0)), page->size()) : window.tabs->rect();
+    TabGroup *group = window.active_group;
+    QWidget *page = group->currentWidget();
+    QRect area = page ? QRect(page->mapTo(&window, QPoint(0, 0)), page->size()) : QRect(group->mapTo(&window, QPoint(0, 0)), group->size());
     int scroll_bar_width = window.style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+
+    // The query field is 28 characters wide. In a narrow group it gives up width, down to 8, so the bar stays over
+    // its group. Narrower still, the bar starts at the group's left and reaches over its scroll bar.
+    int room = area.width() - scroll_bar_width;
+    int character = window.find_field->fontMetrics().averageCharWidth();
+    window.find_field->setMinimumWidth(character * 28);
     window.find_bar->adjustSize();
-    window.find_bar->move(area.right() + 1 - scroll_bar_width - window.find_bar->width(), area.top());
+    if (window.find_bar->width() > room) {
+        window.find_field->setMinimumWidth(std::max(character * 8, character * 28 - (window.find_bar->width() - room)));
+        window.find_bar->adjustSize();
+    }
+
+    int x = std::max(area.left(), area.right() + 1 - scroll_bar_width - window.find_bar->width());
+    window.find_bar->move(x, area.top());
     window.find_bar->raise();
 }
 
@@ -622,10 +762,9 @@ static void place_find_bar(EditorWindow &window)
 // count, previous, next and close. Row two: the replacement, Replace and Replace All.
 static void make_find_bar(EditorWindow &window)
 {
-    window.find_bar = new QFrame(window.tabs);
+    window.find_bar = new QFrame(&window);
     window.find_bar->setFrameShape(QFrame::StyledPanel);
     window.find_bar->setAutoFillBackground(true);
-    window.tabs->installEventFilter(&window);
 
     QGridLayout *grid = new QGridLayout(window.find_bar);
     grid->setContentsMargins(4, 4, 4, 4);
@@ -643,7 +782,6 @@ static void make_find_bar(EditorWindow &window)
 
     window.find_field = new QLineEdit(window.find_bar);
     window.find_field->setPlaceholderText(QStringLiteral("Find"));
-    window.find_field->setMinimumWidth(window.find_field->fontMetrics().averageCharWidth() * 28);
     window.find_field->installEventFilter(&window);
     QObject::connect(window.find_field, &QLineEdit::textChanged, &window, &EditorWindow::find_query_changed);
     grid->addWidget(window.find_field, 0, 1);
@@ -798,34 +936,57 @@ static void view_changed(void *context, TextView &view, uint32_t changes)
     if ((changes & VIEW_CARET_MOVED) && &view == active_view(window) && window.find_bar && window.find_bar->isVisible())
         update_find_count(window);
     if (changes & VIEW_MODIFIED_CHANGED)
-        window.tabs->setTabText(window.tabs->indexOf(&view), tab_label(view));
+        update_tab_label(view);
     if ((changes & VIEW_LANGUAGE_CHANGED) && &view == active_view(window))
         update_language_picker(window);
     if (changes & VIEW_VIM_ACTION)
         QTimer::singleShot(0, &window, &EditorWindow::run_vim_action);
 }
 
+// A view in a window reports to it, and Control and the wheel over it zoom.
+static void attach_view(EditorWindow &window, TextView *view)
+{
+    view->notify = view_changed;
+    view->notify_context = &window;
+    view->viewport()->installEventFilter(&window);
+}
+
+// A new tab, last in the active group.
 static TextView *add_tab(EditorWindow &window, const QString &name, const QString &text, const QString &source_path,
                          const QString &file_path)
 {
     TextView *view = new TextView(name, text, source_path, *current_theme, editor_settings.font_size, editor_settings.text_appearance);
     view->file_path = file_path;
-    view->notify = view_changed;
-    view->notify_context = &window;
-    view->viewport()->installEventFilter(&window);
-    int index = window.tabs->addTab(view, tab_label(*view));
-    window.tabs->setTabToolTip(index, source_path.isEmpty() ? name : QDir::toNativeSeparators(source_path));
+    attach_view(window, view);
+    window.active_group->addTab(view, QString());
+    update_tab_label(*view);
     return view;
 }
 
-// Shows a tab and gives it focus. The tab can be in another window, which then comes to the front.
+// The group the menus, status bar and find bar work on. Its current tab's highlight shows.
+static void set_active_group(EditorWindow &window, TabGroup *group)
+{
+    if (window.active_group == group)
+        return;
+
+    TabGroup *previous = window.active_group;
+    window.active_group = group;
+    previous->tabBar()->update();
+    group->tabBar()->update();
+    show_active_tab(window);
+}
+
+// Shows a tab, makes its group active and gives it focus. The tab can be in another window, which then comes to the
+// front.
 static void select_tab(EditorWindow &window, TextView *view)
 {
-    EditorWindow *owner = static_cast<EditorWindow *>(view->window());
-    owner->tabs->setCurrentWidget(view);
-    if (owner != &window) {
-        owner->raise();
-        owner->activateWindow();
+    EditorWindow &owner = window_of(view);
+    TabGroup *group = group_of(view);
+    group->setCurrentWidget(view);
+    set_active_group(owner, group);
+    if (&owner != &window) {
+        owner.raise();
+        owner.activateWindow();
     }
     view->setFocus();
 }
@@ -838,9 +999,13 @@ static bool is_tab_name_taken(const QString &name)
         if (!window)
             continue;
 
-        for (int index = 0; index < window->tabs->count(); ++index) {
-            if (static_cast<TextView *>(window->tabs->widget(index))->name == name)
-                return true;
+        std::vector<TabGroup *> groups;
+        collect_groups(window->root_splitter, groups);
+        for (TabGroup *group : groups) {
+            for (int index = 0; index < group->count(); ++index) {
+                if (static_cast<TextView *>(group->widget(index))->name == name)
+                    return true;
+            }
         }
     }
 
@@ -921,16 +1086,20 @@ static TextView *tab_for_path(EditorWindow &window, const QString &path)
         if (!each || (each != &window && !each->isVisible()))
             continue;
 
-        for (int index = 0; index < each->tabs->count(); ++index) {
-            TextView *view = static_cast<TextView *>(each->tabs->widget(index));
-            if (view->file_path == path)
-                return view;
-
-            if (view->file_path.compare(path, Qt::CaseInsensitive) == 0) {
-                std::error_code failure;
-                if (std::filesystem::equivalent(QFileInfo(path).filesystemAbsoluteFilePath(),
-                                                QFileInfo(view->file_path).filesystemAbsoluteFilePath(), failure))
+        std::vector<TabGroup *> groups;
+        collect_groups(each->root_splitter, groups);
+        for (TabGroup *group : groups) {
+            for (int index = 0; index < group->count(); ++index) {
+                TextView *view = static_cast<TextView *>(group->widget(index));
+                if (view->file_path == path)
                     return view;
+
+                if (view->file_path.compare(path, Qt::CaseInsensitive) == 0) {
+                    std::error_code failure;
+                    if (std::filesystem::equivalent(QFileInfo(path).filesystemAbsoluteFilePath(),
+                                                    QFileInfo(view->file_path).filesystemAbsoluteFilePath(), failure))
+                        return view;
+                }
             }
         }
     }
@@ -1063,11 +1232,11 @@ static bool reload_tab(TextView &view, FileStamp stamp)
 }
 
 // Compares tabs' files with the versions their text came from: every tab, or the tab each window shows. Asking the
-// file system about a file can take tens of microseconds (57 us measured on Windows), so only the shown tabs are
-// checked every second, and every tab as the editor comes to the front and as it quits. A tab without unsaved changes
-// takes up a changed file, as Visual Studio Code does, unless text is being composed or a Vim change is open, which
-// the next check waits out. A tab with unsaved changes is left for Save to ask about. A missing file marks its tab
-// deleted, and the text counts as unsaved until the file comes back.
+// file system about a file can take tens of microseconds (57 us measured on Windows), so only the shown tabs, each
+// group's current one, are checked every second, and every tab as the editor comes to the front and as it quits. A
+// tab without unsaved changes takes up a changed file, as Visual Studio Code does, unless text is being composed or a
+// Vim change is open, which the next check waits out. A tab with unsaved changes is left for Save to ask about. A
+// missing file marks its tab deleted, and the text counts as unsaved until the file comes back.
 static void check_files_on_disk(bool every_tab)
 {
     for (QWidget *widget : QApplication::topLevelWidgets()) {
@@ -1075,23 +1244,27 @@ static void check_files_on_disk(bool every_tab)
         if (!window || !window->isVisible())
             continue;
 
-        int first = every_tab ? 0 : window->tabs->currentIndex();
-        int end = every_tab ? window->tabs->count() : first + 1;
-        for (int index = std::max(first, 0); index < end; ++index) {
-            TextView &view = *static_cast<TextView *>(window->tabs->widget(index));
-            if (view.file_path.isEmpty())
-                continue;
+        std::vector<TabGroup *> groups;
+        collect_groups(window->root_splitter, groups);
+        for (TabGroup *group : groups) {
+            int first = every_tab ? 0 : group->currentIndex();
+            int end = every_tab ? group->count() : first + 1;
+            for (int index = std::max(first, 0); index < end; ++index) {
+                TextView &view = *static_cast<TextView *>(group->widget(index));
+                if (view.file_path.isEmpty())
+                    continue;
 
-            FileStamp stamp = read_file_stamp(fs_path(view.file_path));
-            bool is_missing = stamp.size < 0;
-            if (is_missing != view.file_missing) {
-                view.file_missing = is_missing;
-                window->tabs->setTabText(index, tab_label(view));
+                FileStamp stamp = read_file_stamp(fs_path(view.file_path));
+                bool is_missing = stamp.size < 0;
+                if (is_missing != view.file_missing) {
+                    view.file_missing = is_missing;
+                    update_tab_label(view);
+                }
+
+                bool is_busy = view.preedit_position >= 0 || (view.vim_on && view.vim.change);
+                if (!is_missing && !view.text.modified && !is_busy && !is_same_file_stamp(stamp, view.file_stamp))
+                    reload_tab(view, stamp);
             }
-
-            bool is_busy = view.preedit_position >= 0 || (view.vim_on && view.vim.change);
-            if (!is_missing && !view.text.modified && !is_busy && !is_same_file_stamp(stamp, view.file_stamp))
-                reload_tab(view, stamp);
         }
     }
 }
@@ -1159,7 +1332,6 @@ static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
     }
 
     // After Save As the tab takes the file's name and path, and detects its language again from the new name.
-    int tab = window.tabs->indexOf(view);
     if (choose_path) {
         info.refresh();
         view->name = info.fileName();
@@ -1168,13 +1340,12 @@ static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
         view->detects_from_text = detect_language(byte_view(view->language_path)) == Language::Plain;
         if (view->mode == Language::Count)
             set_view_language(*view, detect_view_language(*view));
-        window.tabs->setTabToolTip(tab, QDir::toNativeSeparators(info.absoluteFilePath()));
     }
 
     view->file_stamp = read_file_stamp(fs_path(view->file_path));
     view->file_missing = false;
     mark_view_saved(*view);
-    window.tabs->setTabText(tab, tab_label(*view));
+    update_tab_label(*view);
     if (view == active_view(window))
         show_active_tab(window);
     return true;
@@ -1232,6 +1403,82 @@ static bool write_draft(TextView &view)
     return true;
 }
 
+// What write_session gathers as it goes through the windows: session.ini's text, the drafts it names, the drafts to
+// write, and the text versions of the tabs with drafts added up.
+struct SessionWriting {
+    std::string text;
+    std::vector<uint32_t> drafts;
+    std::vector<TextView *> stale_drafts;
+    uint32_t version_total = 0;
+};
+
+// A tab's fields, ending with its tab line.
+static void write_session_tab(SessionWriting &writing, TextView &view, bool is_current)
+{
+    // Text that isn't in its file has a draft, whose text versions count toward the wait for typing. A new draft
+    // takes a number, and a version the text isn't at, so it's written.
+    if (!view.file_path.isEmpty() && !view.text.modified && !view.file_missing) {
+        view.draft_number = 0;
+    } else {
+        if (!view.draft_number) {
+            view.draft_number = next_draft_number;
+            view.draft_text_version = view.text_version - 1;
+            next_draft_number += 1;
+        }
+        if (view.draft_text_version != view.text_version)
+            writing.stale_drafts.push_back(&view);
+        writing.drafts.push_back(view.draft_number);
+        writing.version_total += view.text_version;
+    }
+
+    char fields[320];
+    std::snprintf(fields, sizeof fields,
+                  "draft = %u\nmodified = %s\nline_ending = %s\nbom = %s\nfile_time = %lld\nfile_size = %lld\n"
+                  "caret = %u\nanchor = %u\ntop_line = %u\ncurrent = %s\n",
+                  view.draft_number, view.text.modified ? "true" : "false", LINE_ENDING_NAMES[int(view.file_format.newline)],
+                  view.file_format.bom ? "true" : "false", (long long)view.file_stamp.write_time, (long long)view.file_stamp.size,
+                  view.caret, view.anchor, view.top_line, is_current ? "true" : "false");
+    writing.text += fields;
+    if (!view.file_path.isEmpty()) {
+        writing.text += "file = ";
+        writing.text += view.language_path.constData();
+        writing.text += '\n';
+    }
+    if (view.mode != Language::Count) {
+        writing.text += "language = ";
+        writing.text += language_info(view.mode).name;
+        writing.text += '\n';
+    }
+    writing.text += "tab = ";
+    writing.text += view.name.toUtf8().constData();
+    writing.text += '\n';
+}
+
+// A splitter's line, its orientation and its children's sizes, then its children in order, then an end line. A group
+// is a group line, "active" for the window's active group, then its tabs.
+static void write_session_splitter(SessionWriting &writing, const EditorWindow &window, const QSplitter *splitter)
+{
+    writing.text += splitter->orientation() == Qt::Horizontal ? "split = horizontal" : "split = vertical";
+    QList<int> sizes = splitter->sizes();
+    for (int size : sizes)
+        writing.text += ' ' + std::to_string(size);
+    writing.text += '\n';
+
+    for (int child = 0; child < splitter->count(); ++child) {
+        TabGroup *group = dynamic_cast<TabGroup *>(splitter->widget(child));
+        if (!group) {
+            write_session_splitter(writing, window, static_cast<QSplitter *>(splitter->widget(child)));
+            continue;
+        }
+
+        writing.text += group == window.active_group ? "group = active\n" : "group =\n";
+        for (int index = 0; index < group->count(); ++index)
+            write_session_tab(writing, *static_cast<TextView *>(group->widget(index)), index == group->currentIndex());
+    }
+
+    writing.text += "end =\n";
+}
+
 // Writes the drafts whose text changed, then session.ini if it changed, then deletes the drafts it no longer names.
 // Drafts go first, so session.ini never names one that isn't there. Says whether the session is written, which it
 // can't be without one. With when_idle, it writes nothing while text keeps changing from one call to the next, so
@@ -1254,88 +1501,42 @@ static bool write_session(bool when_idle)
     if (active && active->isVisible())
         windows.push_back(active);
 
-    // session.ini: a window line, then each tab's fields, ending with its tab line.
-    std::string session;
-    std::vector<uint32_t> drafts;
-    std::vector<TextView *> stale_drafts;
-    uint32_t version_total = 0;
+    SessionWriting writing;
     for (EditorWindow *window : windows) {
-        session += "window = ";
-        session += window->saveGeometry().toHex().constData();
-        session += '\n';
-
-        for (int index = 0; index < window->tabs->count(); ++index) {
-            TextView &view = *static_cast<TextView *>(window->tabs->widget(index));
-
-            // Text that isn't in its file has a draft, whose text versions count toward the wait for typing. A new
-            // draft takes a number, and a version the text isn't at, so it's written.
-            if (!view.file_path.isEmpty() && !view.text.modified && !view.file_missing) {
-                view.draft_number = 0;
-            } else {
-                if (!view.draft_number) {
-                    view.draft_number = next_draft_number;
-                    view.draft_text_version = view.text_version - 1;
-                    next_draft_number += 1;
-                }
-                if (view.draft_text_version != view.text_version)
-                    stale_drafts.push_back(&view);
-                drafts.push_back(view.draft_number);
-                version_total += view.text_version;
-            }
-
-            char fields[320];
-            std::snprintf(fields, sizeof fields,
-                          "draft = %u\nmodified = %s\nline_ending = %s\nbom = %s\nfile_time = %lld\nfile_size = %lld\n"
-                          "caret = %u\nanchor = %u\ntop_line = %u\ncurrent = %s\n",
-                          view.draft_number, view.text.modified ? "true" : "false", LINE_ENDING_NAMES[int(view.file_format.newline)],
-                          view.file_format.bom ? "true" : "false", (long long)view.file_stamp.write_time,
-                          (long long)view.file_stamp.size, view.caret, view.anchor, view.top_line,
-                          &view == active_view(*window) ? "true" : "false");
-            session += fields;
-            if (!view.file_path.isEmpty()) {
-                session += "file = ";
-                session += view.language_path.constData();
-                session += '\n';
-            }
-            if (view.mode != Language::Count) {
-                session += "language = ";
-                session += language_info(view.mode).name;
-                session += '\n';
-            }
-            session += "tab = ";
-            session += view.name.toUtf8().constData();
-            session += '\n';
-        }
+        writing.text += "window = ";
+        writing.text += window->saveGeometry().toHex().constData();
+        writing.text += '\n';
+        write_session_splitter(writing, *window, window->root_splitter);
     }
 
     // Text that changed since the last look is still being typed, so it waits.
-    bool text_changed = version_total != session_version_total;
-    session_version_total = version_total;
+    bool text_changed = writing.version_total != session_version_total;
+    session_version_total = writing.version_total;
     if (when_idle && text_changed)
         return true;
 
-    for (TextView *view : stale_drafts) {
+    for (TextView *view : writing.stale_drafts) {
         if (!write_draft(*view))
             return false;
     }
-    if (session == written_session)
+    if (writing.text == written_session)
         return true;
 
     QSaveFile file(session_path);
-    if (!file.open(QIODevice::WriteOnly) || file.write(session.data(), qint64(session.size())) != qint64(session.size()) ||
+    if (!file.open(QIODevice::WriteOnly) || file.write(writing.text.data(), qint64(writing.text.size())) != qint64(writing.text.size()) ||
         !file.commit())
         return false;
 
     // The drafts session.ini no longer names go: their tabs were saved or closed.
     for (uint32_t number : written_drafts) {
         bool is_named = false;
-        for (uint32_t draft : drafts)
+        for (uint32_t draft : writing.drafts)
             is_named = is_named || draft == number;
         if (!is_named)
             QFile::remove(draft_path(number));
     }
-    written_session = session;
-    written_drafts = drafts;
+    written_session = writing.text;
+    written_drafts = writing.drafts;
     return true;
 }
 
@@ -1382,24 +1583,214 @@ static bool confirm_close_tab(EditorWindow &window, TextView *view)
 
 static bool confirm_close(EditorWindow &window)
 {
-    for (int index = 0; index < window.tabs->count(); ++index) {
-        if (!confirm_close_tab(window, static_cast<TextView *>(window.tabs->widget(index))))
-            return false;
+    std::vector<TabGroup *> groups;
+    collect_groups(window.root_splitter, groups);
+    for (TabGroup *group : groups) {
+        for (int index = 0; index < group->count(); ++index) {
+            if (!confirm_close_tab(window, static_cast<TextView *>(group->widget(index))))
+                return false;
+        }
     }
 
     return true;
 }
 
-// Closes a tab, after asking about its changes unless ask is false.
+//
+// Groups: the splits of a window's tabs.
+//
+
+static TabGroup *make_group(EditorWindow &window)
+{
+    TabGroup *group = new TabGroup;
+    group->setDocumentMode(true);
+    group->setTabsClosable(true);
+    group->setElideMode(Qt::ElideMiddle);
+    group->tabBar()->installEventFilter(group);
+    // The find bar follows the active group as it moves and resizes.
+    group->installEventFilter(&window);
+    QObject::connect(group, &QTabWidget::currentChanged, group, &TabGroup::tab_changed);
+    QObject::connect(group, &QTabWidget::tabCloseRequested, group, &TabGroup::tab_close_requested);
+    return group;
+}
+
+static GroupSplitter *make_splitter(Qt::Orientation orientation)
+{
+    GroupSplitter *splitter = new GroupSplitter;
+    splitter->setOrientation(orientation);
+    splitter->setChildrenCollapsible(false);
+    splitter->setHandleWidth(4);
+    return splitter;
+}
+
+// A new, empty group beside a group, after it (right or below) or before it, splitting its room in half. A splitter
+// of the other orientation takes the group's place when its own runs the wrong way, so splitters alternate.
+static TabGroup *split_group(EditorWindow &window, TabGroup *group, Qt::Orientation orientation, bool after)
+{
+    QSplitter *parent = static_cast<QSplitter *>(group->parentWidget());
+    TabGroup *added = make_group(window);
+    int index = parent->indexOf(group);
+    QList<int> sizes = parent->sizes();
+
+    // The root with one group can turn either way.
+    if (parent->count() == 1)
+        parent->setOrientation(orientation);
+
+    if (parent->orientation() == orientation) {
+        int half = sizes[index] / 2;
+        sizes[index] -= half;
+        sizes.insert(after ? index + 1 : index, half);
+        parent->insertWidget(after ? index + 1 : index, added);
+        parent->setSizes(sizes);
+        return added;
+    }
+
+    GroupSplitter *splitter = make_splitter(orientation);
+    parent->replaceWidget(index, splitter);
+    splitter->addWidget(after ? group : added);
+    splitter->addWidget(after ? added : group);
+    group->show();
+    parent->setSizes(sizes);
+    splitter->setSizes({1, 1});
+    return added;
+}
+
+// Removes an empty group. Its neighbor, the group now at its place or the one before, becomes active if it was. A
+// splitter left with one child gives its room to that child. When that child is a splitter, it runs the way the
+// splitter's parent does, so its children join the parent's.
+static void remove_group(EditorWindow &window, TabGroup *group)
+{
+    QSplitter *parent = static_cast<QSplitter *>(group->parentWidget());
+    int index = parent->indexOf(group);
+    QList<int> sizes = parent->sizes();
+    sizes.removeAt(index);
+    group->hide();
+    group->setParent(nullptr);
+    group->deleteLater();
+    parent->setSizes(sizes);
+
+    if (window.active_group == group) {
+        QWidget *neighbor = parent->widget(std::min(index, parent->count() - 1));
+        while (!dynamic_cast<TabGroup *>(neighbor))
+            neighbor = static_cast<QSplitter *>(neighbor)->widget(0);
+        window.active_group = static_cast<TabGroup *>(neighbor);
+        window.active_group->tabBar()->update();
+        show_active_tab(window);
+    }
+
+    if (parent->count() > 1)
+        return;
+
+    QWidget *only = parent->widget(0);
+    QSplitter *only_splitter = dynamic_cast<GroupSplitter *>(only);
+    if (parent == window.root_splitter) {
+        if (!only_splitter)
+            return;
+
+        // The root takes its only splitter's orientation and children.
+        QList<int> inner_sizes = only_splitter->sizes();
+        parent->setOrientation(only_splitter->orientation());
+        while (only_splitter->count())
+            parent->addWidget(only_splitter->widget(0));
+        delete only_splitter;
+        parent->setSizes(inner_sizes);
+        return;
+    }
+
+    QSplitter *grandparent = static_cast<QSplitter *>(parent->parentWidget());
+    int place = grandparent->indexOf(parent);
+    QList<int> outer_sizes = grandparent->sizes();
+    if (!only_splitter) {
+        grandparent->replaceWidget(place, only);
+        only->show();
+        delete parent;
+        grandparent->setSizes(outer_sizes);
+        return;
+    }
+
+    // The children share the room the splitter had, as they shared it inside.
+    QList<int> inner_sizes = only_splitter->sizes();
+    int room = outer_sizes[place], inner_total = 0;
+    for (int size : inner_sizes)
+        inner_total += size;
+    outer_sizes.removeAt(place);
+    for (int child = 0; child < inner_sizes.size(); ++child) {
+        outer_sizes.insert(place + child, inner_total ? room * inner_sizes[child] / inner_total : room / int(inner_sizes.size()));
+        grandparent->insertWidget(place + child, only_splitter->widget(0));
+    }
+    delete parent;
+    grandparent->setSizes(outer_sizes);
+}
+
+static bool is_only_group(const EditorWindow &window, const TabGroup *group)
+{
+    return window.root_splitter->count() == 1 && window.root_splitter->widget(0) == group;
+}
+
+// Takes a tab's view out of its group, which closes when it's left empty, unless it's the window's only group.
+static void take_tab(EditorWindow &window, TextView *view)
+{
+    TabGroup *group = group_of(view);
+    group->removeTab(group->indexOf(view));
+    if (group->count() == 0 && !is_only_group(window, group))
+        remove_group(window, group);
+}
+
+// The window stops pointing at a tab that's closing or leaving it: the tab its run came from, and the tab the find
+// bar counted.
+static void forget_tab(EditorWindow &window, const TextView *view)
+{
+    if (window.run_view == view)
+        window.run_view = nullptr;
+    if (window.counted_view == view)
+        window.counted_view = nullptr;
+}
+
+// Moves a tab into a group at an index in its tab bar as it is now, as that group's current tab, with focus. A tab
+// from another window leaves that window's run and find bar behind, and reports to its new window.
+static void move_tab(TextView *view, TabGroup *group, int index)
+{
+    EditorWindow &from = window_of(view), &to = window_of(group);
+    TabGroup *source = group_of(view);
+    if (source == group && index > group->indexOf(view))
+        index -= 1;
+
+    take_tab(from, view);
+    if (&from != &to) {
+        forget_tab(from, view);
+        view->find_expression = nullptr;
+        view->viewport()->removeEventFilter(&from);
+        attach_view(to, view);
+    }
+
+    group->insertTab(index, view, QString());
+    update_tab_label(*view);
+    group->setCurrentWidget(view);
+    set_active_group(to, group);
+    view->setFocus();
+}
+
+// Split Right and Split Down: the current tab moves into a new group beside its own, which a group's only tab can't.
+static void split_active_group(EditorWindow &window, Qt::Orientation orientation)
+{
+    TextView *view = active_view(window);
+    if (!view || window.active_group->count() < 2)
+        return;
+
+    move_tab(view, split_group(window, window.active_group, orientation, true), 0);
+}
+
+// Closes a tab, after asking about its changes unless ask is false. Focus stays in the window's tabs.
 static void close_tab(EditorWindow &window, TextView *view, bool ask)
 {
     if (ask && !confirm_close_tab(window, view))
         return;
 
-    if (window.run_view == view)
-        window.run_view = nullptr;
-    window.tabs->removeTab(window.tabs->indexOf(view));
+    forget_tab(window, view);
+    bool had_focus = view->hasFocus();
+    take_tab(window, view);
     delete view;
+    if (had_focus && active_view(window))
+        active_view(window)->setFocus();
 }
 
 // Exit: the session keeps every tab as it is. Without one, every window asks about its changed tabs, this one first,
@@ -2240,12 +2631,10 @@ static EditorWindow *create_window()
     window->setWindowTitle(QStringLiteral("Retina Code"));
     window->setAcceptDrops(true);
 
-    window->tabs = new QTabWidget(window);
-    window->tabs->setDocumentMode(true);
-    window->tabs->setTabsClosable(true);
-    window->tabs->setMovable(true);
-    window->tabs->setElideMode(Qt::ElideMiddle);
-    window->setCentralWidget(window->tabs);
+    window->root_splitter = make_splitter(Qt::Horizontal);
+    window->active_group = make_group(*window);
+    window->root_splitter->addWidget(window->active_group);
+    window->setCentralWidget(window->root_splitter);
 
     // The status bar: the caret's line and column, the language picker, the encoding and font size, and on Windows
     // the memory. The picker lists Auto Detect, Plain Text, then the other languages by name.
@@ -2340,9 +2729,14 @@ static EditorWindow *create_window()
     window->vim_mode_action = add_command(view_menu, "&Vim Mode", COMMAND_VIM_MODE, none, QKeySequence::UnknownKey);
     window->vim_mode_action->setCheckable(true);
 
+    // Visual Studio Code's keys: Control+\ splits right, and Control+K Control+\ splits down.
+    view_menu->addSeparator();
+    add_command(view_menu, "Split &Right", COMMAND_SPLIT_RIGHT, QKeySequence(Qt::CTRL | Qt::Key_Backslash), QKeySequence::UnknownKey);
+    add_command(view_menu, "Split &Down", COMMAND_SPLIT_DOWN, QKeySequence(Qt::CTRL | Qt::Key_K, Qt::CTRL | Qt::Key_Backslash),
+                QKeySequence::UnknownKey);
+
     QObject::connect(window->menuBar(), &QMenuBar::triggered, window, &EditorWindow::command_chosen);
-    QObject::connect(window->tabs, &QTabWidget::currentChanged, window, &EditorWindow::tab_changed);
-    QObject::connect(window->tabs, &QTabWidget::tabCloseRequested, window, &EditorWindow::tab_close_requested);
+    QObject::connect(qApp, &QApplication::focusChanged, window, &EditorWindow::focus_changed);
     QObject::connect(window->language_picker, &QComboBox::activated, window, &EditorWindow::language_chosen);
 
 #ifdef SHOWS_MEMORY
@@ -2421,11 +2815,40 @@ static void restore_tab(EditorWindow &window, const SessionTab &tab, const QStri
     set_selection(*view, restored_offset(*view, tab.anchor), restored_offset(*view, tab.caret));
     set_top_line(*view, uint32_t(std::max(tab.top_line, 0)), 0);
     if (tab.is_current)
-        window.tabs->setCurrentWidget(view);
+        group_of(view)->setCurrentWidget(view);
+}
+
+// A splitter session.ini opened, whose children's sizes are set once they're all in.
+struct RestoredSplitter {
+    QSplitter *splitter;
+    QList<int> sizes;
+};
+
+// A restored window drops the groups left empty by tabs that couldn't come back, keeping at least one, makes the
+// group the session named active, and shows.
+static void show_restored_window(EditorWindow &window, TabGroup *active)
+{
+    std::vector<TabGroup *> groups;
+    collect_groups(window.root_splitter, groups);
+    if (groups.empty()) {
+        window.active_group = make_group(window);
+        window.root_splitter->addWidget(window.active_group);
+    } else {
+        window.active_group = active ? active : groups[0];
+        for (TabGroup *group : groups) {
+            if (group->count() == 0 && !is_only_group(window, group))
+                remove_group(window, group);
+        }
+    }
+
+    window.show();
+    show_active_tab(window);
 }
 
 // Opens the windows and tabs session.ini lists, each window shown once its tabs are in. Returns the last window, which
-// was the active one, or null when there's no session.
+// was the active one, or null when there's no session. Tabs go into the group whose line came last, which is the
+// window's active group while they open. A session from before groups has no split or group lines, and its tabs go
+// into one group.
 static EditorWindow *restore_session()
 {
     QFile file(session_path);
@@ -2434,6 +2857,8 @@ static EditorWindow *restore_session()
     QByteArray bytes = file.readAll();
 
     EditorWindow *window = nullptr;
+    TabGroup *active = nullptr;
+    std::vector<RestoredSplitter> splitters;
     SessionTab tab;
     size_t at = 0;
     std::string_view name, value;
@@ -2441,10 +2866,36 @@ static EditorWindow *restore_session()
         QString text = QString::fromUtf8(value.data(), qsizetype(value.size()));
         if (name == "window") {
             if (window)
-                window->show();
+                show_restored_window(*window, active);
             window = create_window();
             window->restoreGeometry(QByteArray::fromHex(text.toLatin1()));
+            delete window->active_group;
+            window->active_group = nullptr;
+            active = nullptr;
+            splitters.clear();
+        } else if (name == "split" && window) {
+            QStringList words = text.split(u' ', Qt::SkipEmptyParts);
+            RestoredSplitter restored;
+            restored.splitter = splitters.empty() ? window->root_splitter : make_splitter(Qt::Horizontal);
+            restored.splitter->setOrientation(words.value(0) == QStringLiteral("vertical") ? Qt::Vertical : Qt::Horizontal);
+            for (qsizetype word = 1; word < words.size(); ++word)
+                restored.sizes.append(words[word].toInt());
+            if (!splitters.empty())
+                splitters.back().splitter->addWidget(restored.splitter);
+            splitters.push_back(restored);
+        } else if (name == "end" && !splitters.empty()) {
+            splitters.back().splitter->setSizes(splitters.back().sizes);
+            splitters.pop_back();
+        } else if (name == "group" && window) {
+            window->active_group = make_group(*window);
+            (splitters.empty() ? window->root_splitter : splitters.back().splitter)->addWidget(window->active_group);
+            if (value == "active")
+                active = window->active_group;
         } else if (name == "tab") {
+            if (window && !window->active_group) {
+                window->active_group = make_group(*window);
+                window->root_splitter->addWidget(window->active_group);
+            }
             if (window)
                 restore_tab(*window, tab, text);
             tab = SessionTab();
@@ -2482,7 +2933,7 @@ static EditorWindow *restore_session()
     }
 
     if (window) {
-        window->show();
+        show_restored_window(*window, active);
         if (active_view(*window))
             select_tab(*window, active_view(*window));
     }
@@ -2522,10 +2973,16 @@ void EditorWindow::command_chosen(QAction *action)
         case COMMAND_SETTINGS: show_settings_window(*this); break;
         case COMMAND_EXIT: quit_application(*this); break;
 
+        // Close Tab in an empty group closes the group, unless it's the window's only one.
         case COMMAND_CLOSE_TAB:
             if (view)
                 close_tab(*this, view, true);
+            else if (!is_only_group(*this, active_group))
+                remove_group(*this, active_group);
             break;
+
+        case COMMAND_SPLIT_RIGHT: split_active_group(*this, Qt::Horizontal); break;
+        case COMMAND_SPLIT_DOWN: split_active_group(*this, Qt::Vertical); break;
 
         case COMMAND_UNDO: run_edit_menu_command(*this, EditCommand::Undo); break;
         case COMMAND_REDO: run_edit_menu_command(*this, EditCommand::Redo); break;
@@ -2602,19 +3059,377 @@ void EditorWindow::command_chosen(QAction *action)
             show_settings_in_every_window();
             save_settings();
             break;
+
     }
 }
 
-// A tab coming into view shows its file as it is on disk now.
-void EditorWindow::tab_changed()
+// The group with focus, or the group of the tab with focus, becomes the active group.
+void EditorWindow::focus_changed(QWidget *, QWidget *now)
 {
-    check_files_on_disk(false);
-    show_active_tab(*this);
+    for (QWidget *widget = now; widget; widget = widget->parentWidget()) {
+        TabGroup *group = dynamic_cast<TabGroup *>(widget);
+        if (group) {
+            if (group->window() == this)
+                set_active_group(*this, group);
+            return;
+        }
+    }
 }
 
-void EditorWindow::tab_close_requested(int index)
+// A tab coming into view shows its file as it is on disk now. A group not yet in a window has nothing to show.
+void TabGroup::tab_changed()
 {
-    close_tab(*this, static_cast<TextView *>(tabs->widget(index)), true);
+    check_files_on_disk(false);
+    EditorWindow *window = dynamic_cast<EditorWindow *>(this->window());
+    if (window && window->active_group == this)
+        show_active_tab(*window);
+}
+
+void TabGroup::tab_close_requested(int index)
+{
+    close_tab(window_of(this), static_cast<TextView *>(widget(index)), true);
+}
+
+//
+// Dragging tabs.
+//
+
+static QRect rect_in_window(const QWidget *widget, const EditorWindow &window)
+{
+    return QRect(widget->mapTo(&window, QPoint(0, 0)), widget->size());
+}
+
+// Where the drop indicator is now on its slide from one place to the next.
+static QRect sliding_rect(const DropOverlay &overlay)
+{
+    qreal done = std::min(qreal(1), overlay.clock.elapsed() / qreal(DROP_SLIDE_MILLISECONDS));
+    QRect from = overlay.from, to = overlay.to;
+    QPoint top_left(from.left() + qRound((to.left() - from.left()) * done), from.top() + qRound((to.top() - from.top()) * done));
+    QPoint bottom_right(from.right() + qRound((to.right() - from.right()) * done), from.bottom() + qRound((to.bottom() - from.bottom()) * done));
+    return QRect(top_left, bottom_right);
+}
+
+void DropOverlay::paintEvent(QPaintEvent *)
+{
+    QColor color = palette().color(QPalette::Highlight);
+    if (!is_bar)
+        color.setAlpha(100);
+    drawn = sliding_rect(*this);
+    QPainter painter(this);
+    painter.fillRect(drawn, color);
+}
+
+void DropOverlay::timerEvent(QTimerEvent *)
+{
+    if (clock.elapsed() >= DROP_SLIDE_MILLISECONDS)
+        frame_timer.stop();
+    update(drawn.united(sliding_rect(*this)));
+}
+
+static void hide_drop_indicator()
+{
+    if (!tab_drag.overlay_window)
+        return;
+
+    tab_drag.overlay_window->drop_overlay->frame_timer.stop();
+    tab_drag.overlay_window->drop_overlay->hide();
+    tab_drag.overlay_window = nullptr;
+}
+
+// Shows the drop indicator at a place in a window: where it appears first, and sliding there from where it was after.
+static void show_drop_indicator(EditorWindow &window, QRect place, bool is_bar)
+{
+    if (tab_drag.overlay_window != &window)
+        hide_drop_indicator();
+    tab_drag.overlay_window = &window;
+
+    DropOverlay *overlay = window.drop_overlay;
+    if (!overlay) {
+        overlay = new DropOverlay;
+        overlay->setParent(&window);
+        overlay->setAttribute(Qt::WA_TransparentForMouseEvents);
+        window.drop_overlay = overlay;
+    }
+
+    if (!overlay->isVisible() || overlay->is_bar != is_bar) {
+        overlay->setGeometry(window.rect());
+        overlay->from = place;
+        overlay->to = place;
+        overlay->drawn = place;
+        overlay->is_bar = is_bar;
+        overlay->show();
+        overlay->raise();
+        overlay->update();
+        return;
+    }
+    if (overlay->to == place)
+        return;
+
+    overlay->from = overlay->drawn;
+    overlay->to = place;
+    overlay->clock.start();
+    overlay->frame_timer.start(16, overlay);
+    overlay->update(overlay->drawn.united(place));
+}
+
+// The target under the cursor, shown by the indicator. Dropping a tab where it is, next to itself in its bar or into
+// its own group, has no target, and neither does splitting a group with its only tab.
+static void update_tab_drag(QPoint global)
+{
+    tab_drag.ghost->move(global + QPoint(GHOST_OFFSET, GHOST_OFFSET));
+    tab_drag.target = DROP_NONE;
+    tab_drag.target_group = nullptr;
+
+    // Outside every window the tab would go to a new window, which the ghost alone shows.
+    QWidget *top = QApplication::topLevelAt(global);
+    EditorWindow *window = dynamic_cast<EditorWindow *>(top);
+    if (!top)
+        tab_drag.target = DROP_NEW_WINDOW;
+    if (!window) {
+        hide_drop_indicator();
+        return;
+    }
+
+    QPoint point = window->mapFromGlobal(global);
+    std::vector<TabGroup *> groups;
+    collect_groups(window->root_splitter, groups);
+    TabGroup *group = nullptr;
+    for (TabGroup *each : groups) {
+        if (rect_in_window(each, *window).contains(point))
+            group = each;
+    }
+    if (!group) {
+        hide_drop_indicator();
+        return;
+    }
+
+    int from = group == group_of(tab_drag.view) ? group->indexOf(tab_drag.view) : -1;
+    QTabBar *bar = group->tabBar();
+    QRect bar_rect = rect_in_window(bar, *window);
+    QRect group_rect = rect_in_window(group, *window);
+
+    // Over the tab bar's row: before the tab whose middle is right of the cursor, or after the last tab.
+    if (point.y() <= bar_rect.bottom()) {
+        int x = point.x() - bar_rect.left();
+        int index = 0;
+        while (index < bar->count() && x > bar->tabRect(index).center().x())
+            index += 1;
+        if (from >= 0 && (index == from || index == from + 1)) {
+            hide_drop_indicator();
+            return;
+        }
+
+        int line_x = 0;
+        if (index < bar->count())
+            line_x = bar->tabRect(index).left();
+        else if (bar->count())
+            line_x = bar->tabRect(bar->count() - 1).right() + 1;
+        tab_drag.target = DROP_TAB_BAR;
+        tab_drag.target_group = group;
+        tab_drag.target_index = index;
+        show_drop_indicator(*window, QRect(bar_rect.left() + line_x - 1, bar_rect.top(), 2, bar_rect.height()), true);
+        return;
+    }
+
+    // Over a group's text, Visual Studio Code's zones: the middle third each way moves the tab into the group, and the
+    // rest splits the group toward the nearest side, with left and right taking the corners. A split shows over the
+    // half of the group the new one would take.
+    if (from >= 0 && group->count() == 1) {
+        hide_drop_indicator();
+        return;
+    }
+
+    QRect content(QPoint(group_rect.left(), bar_rect.bottom() + 1), group_rect.bottomRight());
+    QRect shown = content;
+    int x = point.x() - content.left(), y = point.y() - content.top();
+    int third_width = content.width() / 3, third_height = content.height() / 3;
+    bool is_middle = x > third_width && x < content.width() - third_width && y > third_height && y < content.height() - third_height;
+    if (is_middle && from >= 0) {
+        hide_drop_indicator();
+        return;
+    }
+
+    if (is_middle) {
+        tab_drag.target = DROP_INTO_GROUP;
+    } else if (x <= third_width) {
+        tab_drag.target = DROP_LEFT;
+        shown.setWidth(content.width() / 2);
+    } else if (x >= content.width() - third_width) {
+        tab_drag.target = DROP_RIGHT;
+        shown.setLeft(content.left() + content.width() / 2);
+    } else if (y <= third_height) {
+        tab_drag.target = DROP_UP;
+        shown.setHeight(content.height() / 2);
+    } else {
+        tab_drag.target = DROP_DOWN;
+        shown.setTop(content.top() + content.height() / 2);
+    }
+    tab_drag.target_group = group;
+    show_drop_indicator(*window, shown, false);
+}
+
+// The drag starts once the mouse is far enough from the press: the tab's picture follows the cursor, and the bar
+// takes the keyboard, so Escape cancels.
+static void start_tab_drag(TabGroup *group, QPoint global)
+{
+    QTabBar *bar = group->tabBar();
+    QRect tab = bar->tabRect(group->indexOf(tab_drag.view));
+    tab_drag.is_dragging = true;
+    tab_drag.grab_offset = bar->mapFromGlobal(tab_drag.press_position) - tab.topLeft();
+    tab_drag.ghost = new QLabel(nullptr, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus);
+    tab_drag.ghost->setAttribute(Qt::WA_ShowWithoutActivating);
+    tab_drag.ghost->setPixmap(bar->grab(tab));
+    tab_drag.ghost->setWindowOpacity(0.8);
+    tab_drag.ghost->adjustSize();
+    tab_drag.ghost->show();
+    bar->grabKeyboard();
+    update_tab_drag(global);
+}
+
+static void end_tab_drag(QTabBar *bar)
+{
+    hide_drop_indicator();
+    delete tab_drag.ghost;
+    if (tab_drag.is_dragging)
+        bar->releaseKeyboard();
+    tab_drag = TabDragState();
+}
+
+// The tab goes where the drag showed. A new window opens with the tab under the cursor where it was dropped. A window
+// a drag leaves without tabs closes, unless its output pane shows.
+static void drop_tab(TextView *view, DropTarget target, TabGroup *group, int index, QPoint global, QPoint grab_offset)
+{
+    EditorWindow &from = window_of(view);
+    switch (target) {
+        case DROP_NONE:
+            return;
+
+        case DROP_TAB_BAR: move_tab(view, group, index); break;
+        case DROP_INTO_GROUP: move_tab(view, group, group->count() ? group->currentIndex() + 1 : 0); break;
+        case DROP_LEFT: move_tab(view, split_group(window_of(group), group, Qt::Horizontal, false), 0); break;
+        case DROP_RIGHT: move_tab(view, split_group(window_of(group), group, Qt::Horizontal, true), 0); break;
+        case DROP_UP: move_tab(view, split_group(window_of(group), group, Qt::Vertical, false), 0); break;
+        case DROP_DOWN: move_tab(view, split_group(window_of(group), group, Qt::Vertical, true), 0); break;
+
+        // The window's frame and its layout are known once it exists, before it shows, so it opens in place.
+        case DROP_NEW_WINDOW: {
+            EditorWindow *window = create_window();
+            window->resize(from.size());
+            move_tab(view, window->active_group, 0);
+            window->winId();
+            window->layout()->activate();
+            QMargins frame = window->windowHandle()->frameMargins();
+            QPoint tab_in_window = window->centralWidget()->pos();
+            window->move(global - grab_offset - tab_in_window - QPoint(frame.left(), frame.top()));
+            window->show();
+            window->raise();
+            window->activateWindow();
+            break;
+        }
+    }
+
+    bool is_from_empty = is_only_group(from, from.active_group) && from.active_group->count() == 0;
+    if (&window_of(view) != &from && is_from_empty && !(from.run_pane && from.run_pane->isVisible())) {
+        from.close_approved = true;
+        from.close();
+    }
+}
+
+// A press on a tab, then the mouse moving far enough with the button down, drags the tab. Without a drag, the
+// release gives the tab focus, so its group becomes active. A middle click closes a tab.
+bool TabGroup::eventFilter(QObject *object, QEvent *event)
+{
+    QTabBar *bar = tabBar();
+    if (object != bar)
+        return false;
+
+    switch (event->type()) {
+        case QEvent::MouseButtonPress: {
+            QMouseEvent *mouse = static_cast<QMouseEvent *>(event);
+            int index = bar->tabAt(mouse->position().toPoint());
+            if (mouse->button() == Qt::MiddleButton) {
+                if (index >= 0)
+                    tab_close_requested(index);
+                return true;
+            }
+            if (mouse->button() == Qt::LeftButton && index >= 0) {
+                tab_drag.view = static_cast<TextView *>(widget(index));
+                tab_drag.press_position = mouse->globalPosition().toPoint();
+            }
+            return false;
+        }
+
+        case QEvent::MouseMove: {
+            QMouseEvent *mouse = static_cast<QMouseEvent *>(event);
+            if (!tab_drag.view)
+                return false;
+
+            // The button came up where the bar couldn't hear it, as when another program took the mouse.
+            if (!(mouse->buttons() & Qt::LeftButton)) {
+                end_tab_drag(bar);
+                return false;
+            }
+
+            QPoint global = mouse->globalPosition().toPoint();
+            if (!tab_drag.is_dragging) {
+                if ((global - tab_drag.press_position).manhattanLength() < QApplication::startDragDistance())
+                    return false;
+                start_tab_drag(this, global);
+                return true;
+            }
+            update_tab_drag(global);
+            return true;
+        }
+
+        case QEvent::MouseButtonRelease: {
+            QMouseEvent *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() != Qt::LeftButton || !tab_drag.view)
+                return false;
+
+            if (!tab_drag.is_dragging) {
+                end_tab_drag(bar);
+                if (currentWidget())
+                    currentWidget()->setFocus(Qt::MouseFocusReason);
+                return false;
+            }
+
+            TextView *view = tab_drag.view;
+            DropTarget target = tab_drag.target;
+            TabGroup *group = tab_drag.target_group;
+            int index = tab_drag.target_index;
+            QPoint grab_offset = tab_drag.grab_offset;
+            end_tab_drag(bar);
+            drop_tab(view, target, group, index, mouse->globalPosition().toPoint(), grab_offset);
+            return false;
+        }
+
+        case QEvent::KeyPress:
+            if (tab_drag.is_dragging && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
+                end_tab_drag(bar);
+                return true;
+            }
+            return false;
+
+        default:
+            return false;
+    }
+}
+
+void GroupSplitterHandle::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    painter.fillRect(rect(), palette().window());
+    QColor tint = palette().color(QPalette::WindowText);
+    tint.setAlpha(22);
+    if (orientation() == Qt::Horizontal)
+        painter.fillRect(QRect(width() / 2, 0, 1, height()), tint);
+    else
+        painter.fillRect(QRect(0, height() / 2, width(), 1), tint);
+}
+
+void GroupSplitterHandle::mouseDoubleClickEvent(QMouseEvent *)
+{
+    splitter()->setSizes(QList<int>(splitter()->count(), 1));
 }
 
 void EditorWindow::language_chosen(int row)
@@ -2646,8 +3461,8 @@ void EditorWindow::timerEvent(QTimerEvent *event)
 // when the wheel turns without Control.
 bool EditorWindow::eventFilter(QObject *object, QEvent *event)
 {
-    // The find bar keeps to the top right of the editor as the window resizes.
-    if (event->type() == QEvent::Resize && object == tabs)
+    // The find bar keeps to the top right of the active group as it moves and resizes.
+    if ((event->type() == QEvent::Resize || event->type() == QEvent::Move) && find_bar && object == active_group)
         place_find_bar(*this);
 
     // In the find bar's fields, Return finds the next match, or the one before with Shift, or in the replace field
@@ -2790,26 +3605,31 @@ void EditorWindow::find_query_changed()
 }
 
 // Vim's :w, :wq, :q, :sav, :bn and :bp. They wait for the key that typed them to finish, since closing a tab deletes
-// its view.
+// its view. :bn and :bp go through the tabs of the view's group.
 void EditorWindow::run_vim_action()
 {
+    std::vector<TabGroup *> groups;
+    collect_groups(root_splitter, groups);
     TextView *view = nullptr;
-    for (int index = 0; index < tabs->count() && !view; ++index) {
-        TextView *tab = static_cast<TextView *>(tabs->widget(index));
-        if (tab->vim_action_waiting)
-            view = tab;
+    for (TabGroup *group : groups) {
+        for (int index = 0; index < group->count() && !view; ++index) {
+            TextView *tab = static_cast<TextView *>(group->widget(index));
+            if (tab->vim_action_waiting)
+                view = tab;
+        }
     }
     if (!view)
         return;
 
     view->vim_action_waiting = false;
-    int index = tabs->indexOf(view), count = tabs->count();
+    TabGroup *group = group_of(view);
+    int index = group->indexOf(view), count = group->count();
     switch (view->vim_action) {
         case Vim::Action::Save: save_tab(*this, view, false); break;
         case Vim::Action::SaveAs: save_tab(*this, view, true); break;
         case Vim::Action::Close: close_tab(*this, view, !view->vim_action_force); break;
-        case Vim::Action::NextWindow: tabs->setCurrentIndex((index + 1) % count); break;
-        case Vim::Action::PreviousWindow: tabs->setCurrentIndex((index + count - 1) % count); break;
+        case Vim::Action::NextWindow: group->setCurrentIndex((index + 1) % count); break;
+        case Vim::Action::PreviousWindow: group->setCurrentIndex((index + count - 1) % count); break;
 
         case Vim::Action::SaveClose:
             if (save_tab(*this, view, false))
