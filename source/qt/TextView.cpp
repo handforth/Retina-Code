@@ -155,20 +155,41 @@ struct CompletionWords {
     LexState incoming, outgoing;          // the lexer states around that line when they were collected
 };
 
-class TextView final : public QAbstractScrollArea {
-public:
-    TextView(const QString &name, const QString &units, const QString &source_path, const Theme &theme, int font_size,
-             const TextAppearance &appearance);
-
+// A file's text and what belongs to the file rather than to how it's shown: the buffer with its undo history, the
+// file it's saved to, its language and indentation, and the session's draft of it. One or more views show it, each
+// with its own caret, scroll and layout. Its first view makes it, and its last view frees it.
+struct TextDocument {
     TextBuffer text;
     QString name;
-    QString file_path;            // the file the text is saved to, or empty for a new one
+    QString file_path;                 // the file the text is saved to, or empty for a new one
     FileFormat file_format;
-    FileStamp file_stamp;         // the file as it was when the text last matched it: opened, saved or read again
-    bool file_missing;            // the file was gone at the last check, so the text is the only copy
-    QByteArray language_path;     // the path language detection reads, with forward slashes
-    bool detects_from_text;       // the path names no language, so the first lines decide it
-    Language mode;                // the language chosen in the picker, or Language::Count to detect it
+    FileStamp file_stamp;              // the file as it was when the text last matched it: opened, saved or read again
+    bool file_missing = false;         // the file was gone at the last check, so the text is the only copy
+    QByteArray language_path;          // the path language detection reads, with forward slashes
+    bool detects_from_text = false;    // the path names no language, so the first lines decide it
+    Language mode = Language::Count;   // the language chosen in the picker, or Language::Count to detect it
+    Indentation indentation;
+    uint32_t text_version = 0;         // counts the changes the views have taken up
+    bool was_modified = false;         // text.modified as the views last showed it
+
+    // The session's draft of the text, for text that isn't in a file: its number, or 0 for none, and the text_version
+    // it holds.
+    uint32_t draft_number = 0;
+    uint32_t draft_text_version = 0;
+
+    std::vector<TextView *> views;     // the views showing it
+};
+
+class TextView final : public QAbstractScrollArea {
+public:
+    // A view of a new document with this text, or another view of a document.
+    TextView(const QString &name, const QString &units, const QString &source_path, const Theme &theme, int font_size,
+             const TextAppearance &appearance);
+    TextView(TextDocument &document, const Theme &theme, int font_size, const TextAppearance &appearance);
+    ~TextView() override;
+
+    TextDocument &document;
+    TextBuffer &text;             // the document's
 
     // The selection, as Qt's QTextCursor kept it.
     uint32_t caret, anchor;
@@ -246,7 +267,6 @@ public:
     QBasicTimer vim_flash_timer;
 
     // Typing rules and brackets.
-    Indentation indentation;
     std::vector<TypedPair> typed_pairs;
     BracketMatch brackets;
     QBasicTimer language_check;   // detecting the language again waits for the edit to finish, as Qt's did
@@ -260,13 +280,6 @@ public:
     // What the window wants to hear about.
     void (*notify)(void *context, TextView &view, uint32_t changes);
     void *notify_context;
-    uint32_t text_version;
-    bool was_modified;
-
-    // The session's draft of the text, for text that isn't in a file: its number, or 0 for none, and the text_version
-    // it holds.
-    uint32_t draft_number;
-    uint32_t draft_text_version;
 
     TextViewGutter *gutter;
     bool show_line_numbers;       // the gutter shows them; without them it's only a little padding
@@ -1200,18 +1213,28 @@ static void move_typed_pairs(TextView &view, TypingRange edited, size_t added)
     view.typed_pairs.resize(kept);
 }
 
-// What Qt did once an edit finished: QPlainTextDocumentLayout::documentChanged lays out a line edited in place, or
-// forgets the lines a larger change touched, and the editor moves its typed pairs and bracket outlines with the text.
-// Inside an undo group this waits for the group to end, as Qt waited for the edit block.
-static void react_to_text_change(TextView &view)
+// Where a place in the text goes when [start, start + removed) becomes added units: places before stay, places after
+// move with the text, and places inside keep their distance from the start, as far as the new units reach, so a caret
+// in a rewritten part stays about where it was.
+static uint32_t offset_after_reload(uint32_t offset, uint32_t start, uint32_t removed, uint32_t added)
+{
+    if (offset <= start)
+        return offset;
+    if (offset >= start + removed)
+        return offset - removed + added;
+    return start + std::min(offset - start, added);
+}
+
+static void publish_cursors(TextView &view);
+
+// What Qt did in a view once an edit finished: QPlainTextDocumentLayout::documentChanged lays out a line edited in
+// place, or forgets the lines a larger change touched, and the editor moves its typed pairs and bracket outlines with
+// the text. In the document's other views, the selection and cursors move with the text too, and the scroll stays on
+// the same lines.
+static void follow_text_change(TextView &view, TextChange change, bool is_editing_view)
 {
     TextBuffer &text = view.text;
-    if (text.changed.start == NO_POSITION || text.undo_group_depth > 0)
-        return;
-
-    uint32_t from = text.changed.start, removed = text.changed.old_length, added = text.changed.new_length;
-    text.changed.start = NO_POSITION;
-    view.text_version += 1;
+    uint32_t from = change.start, removed = change.old_length, added = change.new_length;
 
     // Vim follows edits it didn't make itself.
     if (view.vim_on && !view.vim_editing)
@@ -1275,7 +1298,6 @@ static void react_to_text_change(TextView &view)
         last_highlighted = text.lexed_end_line;
     if (last_highlighted >= count)
         last_highlighted = count - 1;
-    text.lexed_end_line = NO_POSITION;
 
     TextChange layout_change = {from, removed, added};
     for (uint32_t line = first_line; line <= last_highlighted; ++line) {
@@ -1316,19 +1338,29 @@ static void react_to_text_change(TextView &view)
     if (line_difference)
         update_gutter_width(view);
 
-    if (text.modified != view.was_modified) {
-        view.was_modified = text.modified;
-        notify_window(view, VIEW_MODIFIED_CHANGED);
-    }
+    // In another view, the selection goes where Vim's cursor went, or moves with the text, and lines that came or went
+    // above the view's top line move it, so the view keeps showing the same text.
+    if (!is_editing_view) {
+        for (Cursor &cursor : view.cursors) {
+            cursor.anchor = offset_after_reload(cursor.anchor, from, removed, added);
+            cursor.head = offset_after_reload(cursor.head, from, removed, added);
+        }
+        if (view.vim_on) {
+            uint32_t cursor = uint32_t(view.vim.cursor < text_length(view) ? view.vim.cursor : text_length(view));
+            view.anchor = view.caret = cursor;
+        } else {
+            view.anchor = offset_after_reload(view.anchor, from, removed, added);
+            view.caret = offset_after_reload(view.caret, from, removed, added);
+        }
+        if (view.cursors.empty())
+            caret_moved(view);
+        else
+            publish_cursors(view);
 
-    // The language follows the first lines when the file's name doesn't say. Qt's version waited for the edit to end.
-    if (view.mode == Language::Count && view.detects_from_text && from < uint32_t(LANGUAGE_PREFIX_LENGTH)) {
-        const char16_t *units = text.units.data();
-        size_t length = text.units.size();
-        bool may_change = text.language != Language::Plain || (length && QChar::isSpace(units[0])) ||
-                          (length >= 2 && ((units[0] == u'#' && units[1] == u'!') || (units[0] == u'<' && units[1] == u'?')));
-        if (may_change)
-            view.language_check.start(0, &view);
+        if (line_difference && first_line < view.top_line) {
+            int64_t top = std::max(int64_t(first_line), int64_t(view.top_line) + line_difference);
+            set_top_line(view, uint32_t(top), 0);
+        }
     }
 
     refresh_bracket_match(view);
@@ -1336,24 +1368,64 @@ static void react_to_text_change(TextView &view)
     view.gutter->update();
 }
 
-// The text was saved, so it no longer counts as modified.
-static void mark_view_saved(TextView &view)
+// An edit finished, so every view of the document takes it up: the one that made it first, then the others. The
+// document counts the change once, and its views hear once whether it's modified now. Inside an undo group this waits
+// for the group to end, as Qt waited for the edit block.
+static void react_to_text_change(TextView &view)
 {
-    mark_text_saved(view.text);
-    if (view.was_modified) {
-        view.was_modified = false;
-        notify_window(view, VIEW_MODIFIED_CHANGED);
+    TextDocument &document = view.document;
+    TextBuffer &text = document.text;
+    if (text.changed.start == NO_POSITION || text.undo_group_depth > 0)
+        return;
+
+    TextChange change = text.changed;
+    text.changed.start = NO_POSITION;
+    document.text_version += 1;
+    follow_text_change(view, change, true);
+    for (TextView *other : document.views) {
+        if (other != &view)
+            follow_text_change(*other, change, false);
     }
+    text.lexed_end_line = NO_POSITION;
+
+    if (text.modified != document.was_modified) {
+        document.was_modified = text.modified;
+        for (TextView *each : document.views)
+            notify_window(*each, VIEW_MODIFIED_CHANGED);
+    }
+
+    // The language follows the first lines when the file's name doesn't say. Qt's version waited for the edit to end.
+    if (document.mode == Language::Count && document.detects_from_text && change.start < uint32_t(LANGUAGE_PREFIX_LENGTH)) {
+        const char16_t *units = text.units.data();
+        size_t length = text.units.size();
+        bool may_change = text.language != Language::Plain || (length && QChar::isSpace(units[0])) ||
+                          (length >= 2 && ((units[0] == u'#' && units[1] == u'!') || (units[0] == u'<' && units[1] == u'?')));
+        if (may_change)
+            view.language_check.start(0, &view);
+    }
+}
+
+// The text was saved, so it no longer counts as modified, in every view of it.
+static void mark_document_saved(TextDocument &document)
+{
+    mark_text_saved(document.text);
+    if (!document.was_modified)
+        return;
+
+    document.was_modified = false;
+    for (TextView *view : document.views)
+        notify_window(*view, VIEW_MODIFIED_CHANGED);
 }
 
 // The text differs from its file, though no edit made it so: it came back from a draft of unsaved changes, or the
 // file stopped being text. It counts as modified until it's saved, whatever undo does.
-static void mark_view_modified(TextView &view)
+static void mark_document_modified(TextDocument &document)
 {
-    view.text.saved_undo_position = NO_POSITION;
-    view.text.modified = true;
-    view.was_modified = true;
-    notify_window(view, VIEW_MODIFIED_CHANGED);
+    document.text.saved_undo_position = NO_POSITION;
+    document.text.modified = true;
+    document.was_modified = true;
+    for (TextView *view : document.views)
+        notify_window(*view, VIEW_MODIFIED_CHANGED);
 }
 
 //
@@ -1648,7 +1720,7 @@ static bool apply_typing(TextView &view, TypingKey key, char16_t character)
 
     TypingSource source = typing_source(view);
     uint32_t at = selection_start(view);
-    std::optional<TypingPlan> plan = PlanTyping(source, view.text.language, typing_context(view, key, at), view.indentation, view.typed_pairs,
+    std::optional<TypingPlan> plan = PlanTyping(source, view.text.language, typing_context(view, key, at), view.document.indentation, view.typed_pairs,
                                                 {at, size_t(selection_end(view) - at)}, key, character);
     if (!plan)
         return false;
@@ -1718,7 +1790,7 @@ static void toggle_line_comment(TextView &view)
     dismiss_completion(view);
     std::vector<CommentEdit> edits;
     ToggleCommentLines(typing_source(view), line_start(view, first), line_end(view, last), comments,
-                       view.indentation.tabWidth, 1, edits);
+                       view.document.indentation.tabWidth, 1, edits);
 
     // The edits are at offsets in the original text, so the selection moves through each one by how much the edits
     // before it changed.
@@ -2558,7 +2630,7 @@ static void edit_cursors(TextView &view, TypingKey key, std::u16string_view type
         uint32_t start = cursor_start(view.cursors[index]), end = cursor_end(view.cursors[index]);
         std::optional<TypingPlan> plan;
         if (rules)
-            plan = PlanTyping(source, view.text.language, typing_context(view, key, start), view.indentation, {}, {start, end - start}, key,
+            plan = PlanTyping(source, view.text.language, typing_context(view, key, start), view.document.indentation, {}, {start, end - start}, key,
                               typed.empty() ? 0 : typed[0]);
 
         CursorTyping typing;
@@ -2988,18 +3060,6 @@ static void replace_all_matches(TextView &view, const QRegularExpression &expres
     caret_moved(view);
 }
 
-// Where a place in the text goes when a reload makes [start, start + removed) added units: places before stay, places
-// after move with the text, and places inside keep their distance from the start, as far as the new units reach, so
-// a caret in a rewritten file stays about where it was.
-static uint32_t offset_after_reload(uint32_t offset, uint32_t start, uint32_t removed, uint32_t added)
-{
-    if (offset <= start)
-        return offset;
-    if (offset >= start + removed)
-        return offset - removed + added;
-    return start + std::min(offset - start, added);
-}
-
 // The text becomes its file's units, which changed on disk, and counts as saved. Only the part between the common
 // start and end is replaced, never splitting a surrogate pair, as one undo step that Undo takes back. The caret, the
 // other cursors and the scroll stay with the text around them.
@@ -3044,7 +3104,7 @@ static void reload_view_text(TextView &view, std::u16string_view units)
         caret_moved(view);
     }
 
-    mark_view_saved(view);
+    mark_document_saved(view.document);
 }
 
 // The folder search's matcher, on the search's thread: job.matcher is the expression the search panel compiled,
@@ -3361,7 +3421,7 @@ static std::optional<Vim::InsertEdit> vim_plan_insert(void *context, Vim::Key ke
     else
         return std::nullopt;
 
-    Indentation indentation = view.indentation;
+    Indentation indentation = view.document.indentation;
     indentation.tabWidth = tab_width;
     indentation.width = indent_width;
     indentation.tabs = !spaces;
@@ -3657,9 +3717,9 @@ static void set_vim_mode(TextView &view, bool on)
     view.vim_on = on;
     if (on) {
         view.vim = Vim::State();
-        view.vim.tabStop = unsigned(view.indentation.tabWidth);
-        view.vim.shiftWidth = unsigned(view.indentation.width);
-        view.vim.expandTab = !view.indentation.tabs;
+        view.vim.tabStop = unsigned(view.document.indentation.tabWidth);
+        view.vim.shiftWidth = unsigned(view.document.indentation.width);
+        view.vim.expandTab = !view.document.indentation.tabs;
         write_vim_options(view);
         view.vim_step = view.text.undo_position;
         Vim::MouseSelection(view.vim, vim_host(view), {selection_start(view), selection_end(view)}, view.caret < view.anchor);
@@ -4422,51 +4482,53 @@ static void apply_font(TextView &view, const QString &family, int pixels, int li
     view.setFont(code);
     view.text_option = QTextOption();
     view.text_option.setWrapMode(QTextOption::NoWrap);
-    view.text_option.setTabStopDistance(QFontMetricsF(code).horizontalAdvance(u' ') * qreal(view.indentation.tabWidth));
+    view.text_option.setTabStopDistance(QFontMetricsF(code).horizontalAdvance(u' ') * qreal(view.document.indentation.tabWidth));
     view.layout_generation += 1;
     update_gutter_width(view);
     view.viewport()->update();
 }
 
 // The language from the file's name, or from the beginning of its text when the name doesn't say.
-static Language detect_text_language(const TextView &view, std::u16string_view units)
+static Language detect_text_language(const TextDocument &document, std::u16string_view units)
 {
     QByteArray beginning = qstring_of(units.substr(0, LANGUAGE_PREFIX_LENGTH)).toUtf8();
-    return detect_language(std::string_view(view.language_path.constData(), size_t(view.language_path.size())),
+    return detect_language(std::string_view(document.language_path.constData(), size_t(document.language_path.size())),
                            std::string_view(beginning.constData(), size_t(beginning.size())));
 }
 
-static Language detect_view_language(const TextView &view)
+static Language detect_document_language(const TextDocument &document)
 {
-    return detect_text_language(view, std::u16string_view(view.text.units.data(), view.text.units.size()));
+    return detect_text_language(document, std::u16string_view(document.text.units.data(), document.text.units.size()));
 }
 
-static bool set_view_language(TextView &view, Language language)
+// The text is lexed again for another language, and every view of it colors its lines again.
+static void set_document_language(TextDocument &document, Language language)
 {
-    if (view.text.language == language)
-        return false;
+    if (document.text.language == language)
+        return;
 
-    set_text_language(view.text, language);
-    build_formats(view);
-    note_all_line_formats(view);
-    view.typed_pairs.clear();
+    set_text_language(document.text, language);
+    for (TextView *view : document.views) {
+        build_formats(*view);
+        note_all_line_formats(*view);
+        view->typed_pairs.clear();
 
-    // QSyntaxHighlighter colors every line again with a QTextCursor that starts on the first line, which lays that
-    // line out, and then every line is laid out again when it is next needed.
-    lay_out_if_needed(view, 0);
-    view.layout_generation += 1;
-    dismiss_completion(view);
-    refresh_bracket_match(view);
-    view.viewport()->update();
-    notify_window(view, VIEW_LANGUAGE_CHANGED);
-    return true;
+        // QSyntaxHighlighter colors every line again with a QTextCursor that starts on the first line, which lays
+        // that line out, and then every line is laid out again when it is next needed.
+        lay_out_if_needed(*view, 0);
+        view->layout_generation += 1;
+        dismiss_completion(*view);
+        refresh_bracket_match(*view);
+        view->viewport()->update();
+        notify_window(*view, VIEW_LANGUAGE_CHANGED);
+    }
 }
 
 // Chooses the language from the picker, or detects it again when mode is Language::Count.
-static void set_language_mode(TextView &view, Language mode)
+static void set_language_mode(TextDocument &document, Language mode)
 {
-    view.mode = mode;
-    set_view_language(view, mode == Language::Count ? detect_view_language(view) : mode);
+    document.mode = mode;
+    set_document_language(document, mode == Language::Count ? detect_document_language(document) : mode);
 }
 
 // QPlainTextEdit::centerCursor.
@@ -4787,14 +4849,31 @@ static QAccessibleInterface *text_view_accessible(const QString &class_name, QOb
 // The widget's events.
 //
 
-TextView::TextView(const QString &view_name, const QString &units, const QString &source_path, const Theme &view_theme,
-                   int font_size, const TextAppearance &view_appearance)
+// A document with its text, before it has a view. The language comes from the text as it was given, line endings and
+// all, as the old editor detected it.
+static TextDocument *make_text_document(const QString &name, const QString &units, const QString &source_path)
 {
-    name = view_name;
-    language_path = QDir::fromNativeSeparators(source_path.isEmpty() ? view_name : source_path).toUtf8();
-    detects_from_text = detect_language(std::string_view(language_path.constData(), size_t(language_path.size()))) == Language::Plain;
-    mode = Language::Count;
+    TextDocument *document = new TextDocument;
+    document->name = name;
+    document->language_path = QDir::fromNativeSeparators(source_path.isEmpty() ? name : source_path).toUtf8();
+    document->detects_from_text = detect_language(std::string_view(document->language_path.constData(),
+                                                                   size_t(document->language_path.size()))) == Language::Plain;
+    QString normalized = units;
+    normalize_line_breaks(normalized);
+    set_text(document->text, view_of(normalized), detect_text_language(*document, view_of(units)));
+    return document;
+}
 
+TextView::TextView(const QString &name, const QString &units, const QString &source_path, const Theme &view_theme,
+                   int font_size, const TextAppearance &view_appearance)
+    : TextView(*make_text_document(name, units, source_path), view_theme, font_size, view_appearance)
+{
+}
+
+// The document's first view finds the indentation its text uses.
+TextView::TextView(TextDocument &shown, const Theme &view_theme, int font_size, const TextAppearance &view_appearance)
+    : document(shown), text(shown.text)
+{
     caret = anchor = 0;
     caret_x = -1;
     overwrite = false;
@@ -4835,11 +4914,6 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
 
     notify = nullptr;
     notify_context = nullptr;
-    text_version = 0;
-    was_modified = false;
-    draft_number = 0;
-    draft_text_version = 0;
-    file_missing = false;
     extra_line_height = 0;
 
     gutter = new TextViewGutter(this);
@@ -4855,17 +4929,15 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
     horizontalScrollBar()->setSingleStep(QGuiApplicationPrivate::platformTheme()->themeHint(QPlatformTheme::ScrollSingleStepDistance).toInt());
     QObject::connect(verticalScrollBar(), &QAbstractSlider::actionTriggered, this, &TextView::scroll_bar_action);
 
-    // The language comes from the text as it was given, line endings and all, as the old editor detected it.
-    QString normalized = units;
-    normalize_line_breaks(normalized);
-    set_text(text, view_of(normalized), detect_text_language(*this, view_of(units)));
     line_sizes.assign(line_count(*this), LineSize{0, 0, 0, 0});
     note_all_line_formats(*this);
 
     // Qt set the scroll bars' ranges when the text went in, so the vertical one is there before the editor is shown.
     adjust_scrollbars(*this);
 
-    indentation = DetectTypingIndentation(typing_source(*this));
+    if (document.views.empty())
+        document.indentation = DetectTypingIndentation(typing_source(*this));
+    document.views.push_back(this);
     apply_font(*this, QString(), font_size, 100);
     build_formats(*this);
 
@@ -4878,6 +4950,21 @@ TextView::TextView(const QString &view_name, const QString &units, const QString
 
     apply_colors(*this);
     refresh_bracket_match(*this);
+}
+
+// A view leaves its document, and the last one frees it. Qt deletes views with their window, so this is the one place
+// every view passes through.
+TextView::~TextView()
+{
+    std::vector<TextView *> &views = document.views;
+    for (size_t index = 0; index < views.size(); ++index) {
+        if (views[index] == this) {
+            views.erase(views.begin() + ptrdiff_t(index));
+            break;
+        }
+    }
+    if (views.empty())
+        delete &document;
 }
 
 bool TextView::event(QEvent *event)
@@ -4970,7 +5057,7 @@ void TextView::keyPressEvent(QKeyEvent *event)
     if (!word && !refine)
         dismiss_completion(*this);
 
-    uint32_t version = text_version;
+    uint32_t version = document.text_version;
     editing_completion = word || refine;
     if (vim_inserting) {
         sync_vim_to_caret(*this);
@@ -4985,7 +5072,7 @@ void TextView::keyPressEvent(QKeyEvent *event)
     }
     editing_completion = false;
 
-    if ((word || refine) && version != text_version)
+    if ((word || refine) && version != document.text_version)
         show_completions(*this, open ? 1 : 2);
 }
 
@@ -5162,10 +5249,10 @@ void TextView::timerEvent(QTimerEvent *event)
         triple_click.stop();
     } else if (event->timerId() == language_check.timerId()) {
         language_check.stop();
-        if (mode == Language::Count) {
+        if (document.mode == Language::Count) {
             // Qt's detection read the beginning with a QTextCursor, which laid out the line it stopped on.
             lay_out_if_needed(*this, line_of_offset(text, qMin(text_length(*this), uint32_t(LANGUAGE_PREFIX_LENGTH))));
-            set_view_language(*this, detect_view_language(*this));
+            set_document_language(document, detect_document_language(document));
         }
     }
 }

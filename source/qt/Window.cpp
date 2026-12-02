@@ -490,6 +490,7 @@ struct EditorWindow : QMainWindow {
     QString run_path;
 
     void closeEvent(QCloseEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dragMoveEvent(QDragMoveEvent *event) override;
     void dropEvent(QDropEvent *event) override;
@@ -536,16 +537,18 @@ static TabGroup *group_of(const TextView *view)
     return static_cast<TabGroup *>(view->parentWidget()->parentWidget());
 }
 
-// A window's groups in the order they're on screen, left to right and top to bottom, added to groups.
+// A window's groups in the order they're on screen, left to right and top to bottom, added to groups. The tree's
+// other leaves, panes that aren't tabs, are left out.
 static void collect_groups(const QSplitter *splitter, std::vector<TabGroup *> &groups)
 {
     for (int index = 0; index < splitter->count(); ++index) {
         QWidget *child = splitter->widget(index);
         TabGroup *group = dynamic_cast<TabGroup *>(child);
+        GroupSplitter *inner = dynamic_cast<GroupSplitter *>(child);
         if (group)
             groups.push_back(group);
-        else
-            collect_groups(static_cast<QSplitter *>(child), groups);
+        else if (inner)
+            collect_groups(inner, groups);
     }
 }
 
@@ -558,9 +561,9 @@ static bool is_active_group_tab_bar(const QTabBar *bar)
 
 static QString tab_label(const TextView &view)
 {
-    QString label = view.name;
+    QString label = view.document.name;
     label.replace(u'&', QStringLiteral("&&"));
-    if (view.file_missing)
+    if (view.document.file_missing)
         label += QStringLiteral(" (deleted)");
     return view.text.modified ? QStringLiteral("* ") + label : label;
 }
@@ -568,7 +571,7 @@ static QString tab_label(const TextView &view)
 // The path the tab's file was opened or saved at, which runs use, or nothing for text that was never saved.
 static QString saved_path(const TextView &view)
 {
-    return view.file_path.isEmpty() ? QString() : QString::fromUtf8(view.language_path);
+    return view.document.file_path.isEmpty() ? QString() : QString::fromUtf8(view.document.language_path);
 }
 
 // The tab's label and tool tip, the file's path or the tab's name, after its name, file or saved state changed.
@@ -578,16 +581,16 @@ static void update_tab_label(TextView &view)
     int index = group->indexOf(&view);
     QString path = saved_path(view);
     group->setTabText(index, tab_label(view));
-    group->setTabToolTip(index, path.isEmpty() ? view.name : QDir::toNativeSeparators(path));
+    group->setTabToolTip(index, path.isEmpty() ? view.document.name : QDir::toNativeSeparators(path));
 }
 
 // The text as it's saved: UTF-8, with the file's own line endings.
 static QByteArray source_bytes(const TextView &view)
 {
     QString text = qstring_of(std::u16string_view(view.text.units.data(), view.text.units.size()));
-    if (view.file_format.newline == LineEnding::CRLF)
+    if (view.document.file_format.newline == LineEnding::CRLF)
         text.replace(u'\n', QStringLiteral("\r\n"));
-    else if (view.file_format.newline == LineEnding::CR)
+    else if (view.document.file_format.newline == LineEnding::CR)
         text.replace(u'\n', u'\r');
     return text.toUtf8();
 }
@@ -623,12 +626,12 @@ static void update_language_picker(EditorWindow &window)
 {
     TextView *view = active_view(window);
     QString automatic = QStringLiteral("Auto Detect");
-    if (view && view->mode == Language::Count)
+    if (view && view->document.mode == Language::Count)
         automatic = QStringLiteral("%1 (Auto)").arg(QString::fromUtf8(language_info(view->text.language).name));
 
     window.language_picker->setEnabled(view != nullptr);
     window.language_picker->setItemText(0, automatic);
-    window.language_picker->setCurrentIndex(view ? window.language_picker->findData(int(view->mode)) : -1);
+    window.language_picker->setCurrentIndex(view ? window.language_picker->findData(int(view->document.mode)) : -1);
 }
 
 //
@@ -662,11 +665,11 @@ static void update_find_count(EditorWindow &window)
 
     // With nothing selected the count can't change until the text does, so moving the caret doesn't count again.
     uint32_t selected_number = 0;
-    bool is_counted = window.counted_view == view && window.counted_version == view->text_version;
+    bool is_counted = window.counted_view == view && window.counted_version == view->document.text_version;
     if (view->caret != view->anchor || !is_counted) {
         window.counted_matches = count_matches(*view, window.find_expression, MAX_COUNTED_MATCHES + 1, selected_number);
         window.counted_view = view;
-        window.counted_version = view->text_version;
+        window.counted_version = view->document.text_version;
     }
 
     QString count = window.counted_matches > MAX_COUNTED_MATCHES ? QStringLiteral("%1+").arg(MAX_COUNTED_MATCHES) : QString::number(window.counted_matches);
@@ -907,13 +910,11 @@ static void show_settings_in_view(TextView &view)
     set_vim_mode(view, editor_settings.vim_mode);
 }
 
-// The window shows the current tab in its title, the language picker, and the status bar. The tab takes up the
-// settings, which may have changed while it was hidden, and the find bar's search.
+// The window shows the active group's current tab in its title, the language picker, and the status bar, and the
+// tab takes up the find bar's search.
 static void show_active_tab(EditorWindow &window)
 {
     TextView *view = active_view(window);
-    if (view)
-        show_settings_in_view(*view);
     if (window.find_bar) {
         window.counted_view = nullptr;
         show_find_matches(window);
@@ -921,7 +922,7 @@ static void show_active_tab(EditorWindow &window)
     }
     window.line_numbers_action->setChecked(editor_settings.show_line_numbers);
     window.vim_mode_action->setChecked(editor_settings.vim_mode);
-    window.setWindowTitle(view ? view->name + QStringLiteral(" — Retina Code") : QStringLiteral("Retina Code"));
+    window.setWindowTitle(view ? view->document.name + QStringLiteral(" — Retina Code") : QStringLiteral("Retina Code"));
     update_language_picker(window);
     update_status(window);
 }
@@ -951,16 +952,37 @@ static void attach_view(EditorWindow &window, TextView *view)
     view->viewport()->installEventFilter(&window);
 }
 
-// A new tab, last in the active group.
+// A view goes last in a group of a window.
+static void put_view_in_group(EditorWindow &window, TabGroup &group, TextView *view)
+{
+    attach_view(window, view);
+    group.addTab(view, QString());
+    update_tab_label(*view);
+}
+
+// A new tab, with a new document, last in the active group.
 static TextView *add_tab(EditorWindow &window, const QString &name, const QString &text, const QString &source_path,
                          const QString &file_path)
 {
     TextView *view = new TextView(name, text, source_path, *current_theme, editor_settings.font_size, editor_settings.text_appearance);
-    view->file_path = file_path;
-    attach_view(window, view);
-    window.active_group->addTab(view, QString());
-    update_tab_label(*view);
+    view->document.file_path = file_path;
+    put_view_in_group(window, *window.active_group, view);
     return view;
+}
+
+// Another view of a document, last in a group of a window.
+static TextView *add_document_view(EditorWindow &window, TabGroup &group, TextDocument &document)
+{
+    TextView *view = new TextView(document, *current_theme, editor_settings.font_size, editor_settings.text_appearance);
+    put_view_in_group(window, group, view);
+    return view;
+}
+
+// Every view of a document shows its name and saved state.
+static void update_document_labels(TextDocument &document)
+{
+    for (TextView *view : document.views)
+        update_tab_label(*view);
 }
 
 // The group the menus, status bar and find bar work on. Its current tab's highlight shows.
@@ -1003,7 +1025,7 @@ static bool is_tab_name_taken(const QString &name)
         collect_groups(window->root_splitter, groups);
         for (TabGroup *group : groups) {
             for (int index = 0; index < group->count(); ++index) {
-                if (static_cast<TextView *>(group->widget(index))->name == name)
+                if (static_cast<TextView *>(group->widget(index))->document.name == name)
                     return true;
             }
         }
@@ -1029,13 +1051,22 @@ static void load_samples(EditorWindow &window)
     select_tab(window, first);
 }
 
-// Every window shows the settings as they are now.
+// Every window shows the settings as they are now, in every group's shown tab. Hidden tabs take them up as they're
+// shown.
 static void show_settings_in_every_window()
 {
     for (QWidget *widget : QApplication::topLevelWidgets()) {
         EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
-        if (window)
-            show_active_tab(*window);
+        if (!window)
+            continue;
+
+        std::vector<TabGroup *> groups;
+        collect_groups(window->root_splitter, groups);
+        for (TabGroup *group : groups) {
+            if (group->currentWidget())
+                show_settings_in_view(*static_cast<TextView *>(group->currentWidget()));
+        }
+        show_active_tab(*window);
     }
 }
 
@@ -1091,13 +1122,13 @@ static TextView *tab_for_path(EditorWindow &window, const QString &path)
         for (TabGroup *group : groups) {
             for (int index = 0; index < group->count(); ++index) {
                 TextView *view = static_cast<TextView *>(group->widget(index));
-                if (view->file_path == path)
+                if (view->document.file_path == path)
                     return view;
 
-                if (view->file_path.compare(path, Qt::CaseInsensitive) == 0) {
+                if (view->document.file_path.compare(path, Qt::CaseInsensitive) == 0) {
                     std::error_code failure;
                     if (std::filesystem::equivalent(QFileInfo(path).filesystemAbsoluteFilePath(),
-                                                    QFileInfo(view->file_path).filesystemAbsoluteFilePath(), failure))
+                                                    QFileInfo(view->document.file_path).filesystemAbsoluteFilePath(), failure))
                         return view;
                 }
             }
@@ -1165,8 +1196,8 @@ static TextView *open_file(EditorWindow &window, const QString &path, QString &e
     }
 
     TextView *view = add_tab(window, info.fileName(), text, source, file_path);
-    view->file_format = format;
-    view->file_stamp = stamp;
+    view->document.file_format = format;
+    view->document.file_stamp = stamp;
     return view;
 }
 
@@ -1198,7 +1229,7 @@ static QString write_file(const TextView &view, const QString &path)
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly))
         return file.errorString();
-    if (view.file_format.bom && file.write(UTF8_BOM, 3) != 3)
+    if (view.document.file_format.bom && file.write(UTF8_BOM, 3) != 3)
         return file.errorString();
 
     QByteArray bytes = source_bytes(view);
@@ -1215,19 +1246,19 @@ static bool reload_tab(TextView &view, FileStamp stamp)
 {
     QByteArray bytes;
     QString error;
-    if (!read_entire_file(view.file_path, bytes, error))
+    if (!read_entire_file(view.document.file_path, bytes, error))
         return false;
     QString text;
     FileFormat format;
     if (!decode_text(bytes, text, format)) {
-        mark_view_modified(view);
+        mark_document_modified(view.document);
         return false;
     }
     bytes.clear();
 
     reload_view_text(view, view_of(text));
-    view.file_format = format;
-    view.file_stamp = stamp;
+    view.document.file_format = format;
+    view.document.file_stamp = stamp;
     return true;
 }
 
@@ -1251,18 +1282,18 @@ static void check_files_on_disk(bool every_tab)
             int end = every_tab ? group->count() : first + 1;
             for (int index = std::max(first, 0); index < end; ++index) {
                 TextView &view = *static_cast<TextView *>(group->widget(index));
-                if (view.file_path.isEmpty())
+                if (view.document.file_path.isEmpty())
                     continue;
 
-                FileStamp stamp = read_file_stamp(fs_path(view.file_path));
+                FileStamp stamp = read_file_stamp(fs_path(view.document.file_path));
                 bool is_missing = stamp.size < 0;
-                if (is_missing != view.file_missing) {
-                    view.file_missing = is_missing;
-                    update_tab_label(view);
+                if (is_missing != view.document.file_missing) {
+                    view.document.file_missing = is_missing;
+                    update_document_labels(view.document);
                 }
 
                 bool is_busy = view.preedit_position >= 0 || (view.vim_on && view.vim.change);
-                if (!is_missing && !view.text.modified && !is_busy && !is_same_file_stamp(stamp, view.file_stamp))
+                if (!is_missing && !view.text.modified && !is_busy && !is_same_file_stamp(stamp, view.document.file_stamp))
                     reload_tab(view, stamp);
             }
         }
@@ -1275,7 +1306,7 @@ static void check_files_on_disk(bool every_tab)
 static bool confirm_overwrite_changed_file(EditorWindow &window, TextView &view, FileStamp stamp)
 {
     QMessageBox message(QMessageBox::Warning, QStringLiteral("File Changed on Disk"),
-                        QStringLiteral("%1 changed on disk since it was opened or saved.").arg(view.name), QMessageBox::Cancel, &window);
+                        QStringLiteral("%1 changed on disk since it was opened or saved.").arg(view.document.name), QMessageBox::Cancel, &window);
     message.setTextFormat(Qt::PlainText);
     message.setInformativeText(QStringLiteral("Overwrite it with your changes, or revert to the file on disk? After a revert, Undo brings your changes back."));
     QPushButton *overwrite = message.addButton(QStringLiteral("Overwrite"), QMessageBox::AcceptRole);
@@ -1283,7 +1314,7 @@ static bool confirm_overwrite_changed_file(EditorWindow &window, TextView &view,
     message.exec();
 
     if (message.clickedButton() == revert && !reload_tab(view, stamp))
-        show_warning(window, QStringLiteral("Could Not Revert"), QStringLiteral("%1 can't be read as UTF-8 text right now.").arg(view.name), QString());
+        show_warning(window, QStringLiteral("Could Not Revert"), QStringLiteral("%1 can't be read as UTF-8 text right now.").arg(view.document.name), QString());
     return message.clickedButton() == overwrite;
 }
 
@@ -1293,23 +1324,23 @@ static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
 {
     if (!view)
         return false;
-    choose_path = choose_path || view->file_path.isEmpty();
-    if (!choose_path && !view->text.modified && !view->file_missing)
+    choose_path = choose_path || view->document.file_path.isEmpty();
+    if (!choose_path && !view->text.modified && !view->document.file_missing)
         return true;
 
     if (!choose_path) {
-        FileStamp stamp = read_file_stamp(fs_path(view->file_path));
-        if (stamp.size >= 0 && !is_same_file_stamp(stamp, view->file_stamp) && !confirm_overwrite_changed_file(window, *view, stamp))
+        FileStamp stamp = read_file_stamp(fs_path(view->document.file_path));
+        if (stamp.size >= 0 && !is_same_file_stamp(stamp, view->document.file_stamp) && !confirm_overwrite_changed_file(window, *view, stamp))
             return false;
     }
 
-    QString path = view->file_path;
+    QString path = view->document.file_path;
     if (choose_path) {
         QString suggested = saved_path(*view);
         if (suggested.isEmpty()) {
             QString documents = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
             QDir folder(!documents.isEmpty() && QDir(documents).exists() ? documents : QDir::homePath());
-            suggested = folder.filePath(view->name);
+            suggested = folder.filePath(view->document.name);
         }
         path = QFileDialog::getSaveFileName(&window, QStringLiteral("Save As"), suggested);
         if (path.isEmpty())
@@ -1319,7 +1350,7 @@ static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
     QFileInfo info(path);
     QString destination = resolved_path(info);
     TextView *other = choose_path ? tab_for_path(window, destination) : nullptr;
-    if (other && other != view) {
+    if (other && &other->document != &view->document) {
         show_warning(window, QStringLiteral("Could Not Save"),
                      QStringLiteral("%1 — This file is open in another tab.").arg(QDir::toNativeSeparators(path)), QString());
         return false;
@@ -1334,18 +1365,18 @@ static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
     // After Save As the tab takes the file's name and path, and detects its language again from the new name.
     if (choose_path) {
         info.refresh();
-        view->name = info.fileName();
-        view->file_path = resolved_path(info);
-        view->language_path = QDir::fromNativeSeparators(info.absoluteFilePath()).toUtf8();
-        view->detects_from_text = detect_language(byte_view(view->language_path)) == Language::Plain;
-        if (view->mode == Language::Count)
-            set_view_language(*view, detect_view_language(*view));
+        view->document.name = info.fileName();
+        view->document.file_path = resolved_path(info);
+        view->document.language_path = QDir::fromNativeSeparators(info.absoluteFilePath()).toUtf8();
+        view->document.detects_from_text = detect_language(byte_view(view->document.language_path)) == Language::Plain;
+        if (view->document.mode == Language::Count)
+            set_document_language(view->document, detect_document_language(view->document));
     }
 
-    view->file_stamp = read_file_stamp(fs_path(view->file_path));
-    view->file_missing = false;
-    mark_view_saved(*view);
-    update_tab_label(*view);
+    view->document.file_stamp = read_file_stamp(fs_path(view->document.file_path));
+    view->document.file_missing = false;
+    mark_document_saved(view->document);
+    update_document_labels(view->document);
     if (view == active_view(window))
         show_active_tab(window);
     return true;
@@ -1391,15 +1422,15 @@ static void start_session(const QString &data_folder)
     }
 }
 
-// Writes the tab's text to its draft in one step, so a write that fails leaves the draft as it was.
-static bool write_draft(TextView &view)
+// Writes the document's text to its draft in one step, so a write that fails leaves the draft as it was.
+static bool write_draft(TextDocument &document)
 {
-    QByteArray bytes = QStringView(view.text.units.data(), qsizetype(view.text.units.size())).toUtf8();
-    QSaveFile file(draft_path(view.draft_number));
+    QByteArray bytes = QStringView(document.text.units.data(), qsizetype(document.text.units.size())).toUtf8();
+    QSaveFile file(draft_path(document.draft_number));
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
         return false;
 
-    view.draft_text_version = view.text_version;
+    document.draft_text_version = document.text_version;
     return true;
 }
 
@@ -1408,49 +1439,56 @@ static bool write_draft(TextView &view)
 struct SessionWriting {
     std::string text;
     std::vector<uint32_t> drafts;
-    std::vector<TextView *> stale_drafts;
+    std::vector<TextDocument *> stale_drafts;
     uint32_t version_total = 0;
 };
 
-// A tab's fields, ending with its tab line.
+// A tab's fields, ending with its tab line. Each view of a document is a tab, with the document's draft.
 static void write_session_tab(SessionWriting &writing, TextView &view, bool is_current)
 {
     // Text that isn't in its file has a draft, whose text versions count toward the wait for typing. A new draft
-    // takes a number, and a version the text isn't at, so it's written.
-    if (!view.file_path.isEmpty() && !view.text.modified && !view.file_missing) {
-        view.draft_number = 0;
+    // takes a number, and a version the text isn't at, so it's written. A document's other views find it counted.
+    TextDocument &document = view.document;
+    if (!document.file_path.isEmpty() && !document.text.modified && !document.file_missing) {
+        document.draft_number = 0;
     } else {
-        if (!view.draft_number) {
-            view.draft_number = next_draft_number;
-            view.draft_text_version = view.text_version - 1;
+        if (!document.draft_number) {
+            document.draft_number = next_draft_number;
+            document.draft_text_version = document.text_version - 1;
             next_draft_number += 1;
         }
-        if (view.draft_text_version != view.text_version)
-            writing.stale_drafts.push_back(&view);
-        writing.drafts.push_back(view.draft_number);
-        writing.version_total += view.text_version;
+
+        bool is_counted = false;
+        for (uint32_t draft : writing.drafts)
+            is_counted = is_counted || draft == document.draft_number;
+        if (!is_counted) {
+            if (document.draft_text_version != document.text_version)
+                writing.stale_drafts.push_back(&document);
+            writing.drafts.push_back(document.draft_number);
+            writing.version_total += document.text_version;
+        }
     }
 
     char fields[320];
     std::snprintf(fields, sizeof fields,
                   "draft = %u\nmodified = %s\nline_ending = %s\nbom = %s\nfile_time = %lld\nfile_size = %lld\n"
                   "caret = %u\nanchor = %u\ntop_line = %u\ncurrent = %s\n",
-                  view.draft_number, view.text.modified ? "true" : "false", LINE_ENDING_NAMES[int(view.file_format.newline)],
-                  view.file_format.bom ? "true" : "false", (long long)view.file_stamp.write_time, (long long)view.file_stamp.size,
+                  document.draft_number, document.text.modified ? "true" : "false", LINE_ENDING_NAMES[int(document.file_format.newline)],
+                  document.file_format.bom ? "true" : "false", (long long)document.file_stamp.write_time, (long long)document.file_stamp.size,
                   view.caret, view.anchor, view.top_line, is_current ? "true" : "false");
     writing.text += fields;
-    if (!view.file_path.isEmpty()) {
+    if (!document.file_path.isEmpty()) {
         writing.text += "file = ";
-        writing.text += view.language_path.constData();
+        writing.text += document.language_path.constData();
         writing.text += '\n';
     }
-    if (view.mode != Language::Count) {
+    if (document.mode != Language::Count) {
         writing.text += "language = ";
-        writing.text += language_info(view.mode).name;
+        writing.text += language_info(document.mode).name;
         writing.text += '\n';
     }
     writing.text += "tab = ";
-    writing.text += view.name.toUtf8().constData();
+    writing.text += document.name.toUtf8().constData();
     writing.text += '\n';
 }
 
@@ -1464,12 +1502,14 @@ static void write_session_splitter(SessionWriting &writing, const EditorWindow &
         writing.text += ' ' + std::to_string(size);
     writing.text += '\n';
 
+    // Panes that aren't tabs aren't kept yet.
     for (int child = 0; child < splitter->count(); ++child) {
         TabGroup *group = dynamic_cast<TabGroup *>(splitter->widget(child));
-        if (!group) {
-            write_session_splitter(writing, window, static_cast<QSplitter *>(splitter->widget(child)));
+        GroupSplitter *inner = dynamic_cast<GroupSplitter *>(splitter->widget(child));
+        if (inner)
+            write_session_splitter(writing, window, inner);
+        if (!group)
             continue;
-        }
 
         writing.text += group == window.active_group ? "group = active\n" : "group =\n";
         for (int index = 0; index < group->count(); ++index)
@@ -1515,8 +1555,8 @@ static bool write_session(bool when_idle)
     if (when_idle && text_changed)
         return true;
 
-    for (TextView *view : writing.stale_drafts) {
-        if (!write_draft(*view))
+    for (TextDocument *document : writing.stale_drafts) {
+        if (!write_draft(*document))
             return false;
     }
     if (writing.text == written_session)
@@ -1569,11 +1609,11 @@ static bool end_session()
 // Asks whether to save a tab's changes before it closes. Says whether it may close.
 static bool confirm_close_tab(EditorWindow &window, TextView *view)
 {
-    if (!view->text.modified && !view->file_missing)
+    if (!view->text.modified && !view->document.file_missing)
         return true;
 
     QString question = view->text.modified ? QStringLiteral("Save changes to %1?") : QStringLiteral("%1 was deleted on disk. Save it?");
-    QMessageBox::StandardButton choice = QMessageBox::question(&window, QStringLiteral("Unsaved Changes"), question.arg(view->name),
+    QMessageBox::StandardButton choice = QMessageBox::question(&window, QStringLiteral("Unsaved Changes"), question.arg(view->document.name),
                                                                QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
                                                                QMessageBox::Cancel);
     if (choice == QMessageBox::Save)
@@ -1581,13 +1621,20 @@ static bool confirm_close_tab(EditorWindow &window, TextView *view)
     return choice == QMessageBox::Discard;
 }
 
-static bool confirm_close(EditorWindow &window)
+// Asks about the changed documents a closing window takes with it, or when quitting, the changed documents of every
+// window, as each window is asked in turn. A document is asked about once, at its first view, and not while a view of
+// it stays open in another window. Says whether the window may close.
+static bool confirm_close(EditorWindow &window, bool is_quitting)
 {
     std::vector<TabGroup *> groups;
     collect_groups(window.root_splitter, groups);
     for (TabGroup *group : groups) {
         for (int index = 0; index < group->count(); ++index) {
-            if (!confirm_close_tab(window, static_cast<TextView *>(group->widget(index))))
+            TextView *view = static_cast<TextView *>(group->widget(index));
+            bool is_last_view = true;
+            for (TextView *other : view->document.views)
+                is_last_view = is_last_view && (is_quitting || &window_of(other) == &window);
+            if (is_last_view && view == view->document.views[0] && !confirm_close_tab(window, view))
                 return false;
         }
     }
@@ -1622,16 +1669,16 @@ static GroupSplitter *make_splitter(Qt::Orientation orientation)
     return splitter;
 }
 
-// A new, empty group beside a group, after it (right or below) or before it, splitting its room in half. A splitter
-// of the other orientation takes the group's place when its own runs the wrong way, so splitters alternate.
-static TabGroup *split_group(EditorWindow &window, TabGroup *group, Qt::Orientation orientation, bool after)
+// Puts a pane beside a leaf of the tree, a group or a pane that isn't tabs, after it (right or below) or before it,
+// splitting its room in half. A splitter of the other orientation takes the leaf's place when its own runs the wrong
+// way, so splitters alternate.
+static void put_beside_leaf(QWidget *leaf, QWidget *added, Qt::Orientation orientation, bool after)
 {
-    QSplitter *parent = static_cast<QSplitter *>(group->parentWidget());
-    TabGroup *added = make_group(window);
-    int index = parent->indexOf(group);
+    QSplitter *parent = static_cast<QSplitter *>(leaf->parentWidget());
+    int index = parent->indexOf(leaf);
     QList<int> sizes = parent->sizes();
 
-    // The root with one group can turn either way.
+    // The root with one leaf can turn either way.
     if (parent->count() == 1)
         parent->setOrientation(orientation);
 
@@ -1641,24 +1688,38 @@ static TabGroup *split_group(EditorWindow &window, TabGroup *group, Qt::Orientat
         sizes.insert(after ? index + 1 : index, half);
         parent->insertWidget(after ? index + 1 : index, added);
         parent->setSizes(sizes);
-        return added;
+        return;
     }
 
     GroupSplitter *splitter = make_splitter(orientation);
     parent->replaceWidget(index, splitter);
-    splitter->addWidget(after ? group : added);
-    splitter->addWidget(after ? added : group);
-    group->show();
+    splitter->addWidget(after ? leaf : added);
+    splitter->addWidget(after ? added : leaf);
+    leaf->show();
     parent->setSizes(sizes);
     splitter->setSizes({1, 1});
+}
+
+// A new, empty group beside a group.
+static TabGroup *split_group(EditorWindow &window, TabGroup *group, Qt::Orientation orientation, bool after)
+{
+    TabGroup *added = make_group(window);
+    put_beside_leaf(group, added, orientation, after);
     return added;
 }
 
-// Removes an empty group. Its neighbor, the group now at its place or the one before, becomes active if it was. A
-// splitter left with one child gives its room to that child. When that child is a splitter, it runs the way the
+// Removes an empty group, which mustn't be the window's last. The group after it on screen, or before it when it's
+// the last on screen, becomes active if it was. A splitter left with one child gives its room to that child. When that child is a splitter, it runs the way the
 // splitter's parent does, so its children join the parent's.
 static void remove_group(EditorWindow &window, TabGroup *group)
 {
+    std::vector<TabGroup *> groups;
+    collect_groups(window.root_splitter, groups);
+    size_t screen_index = 0;
+    while (groups[screen_index] != group)
+        screen_index += 1;
+    TabGroup *neighbor = screen_index + 1 < groups.size() ? groups[screen_index + 1] : groups[screen_index - 1];
+
     QSplitter *parent = static_cast<QSplitter *>(group->parentWidget());
     int index = parent->indexOf(group);
     QList<int> sizes = parent->sizes();
@@ -1669,11 +1730,8 @@ static void remove_group(EditorWindow &window, TabGroup *group)
     parent->setSizes(sizes);
 
     if (window.active_group == group) {
-        QWidget *neighbor = parent->widget(std::min(index, parent->count() - 1));
-        while (!dynamic_cast<TabGroup *>(neighbor))
-            neighbor = static_cast<QSplitter *>(neighbor)->widget(0);
-        window.active_group = static_cast<TabGroup *>(neighbor);
-        window.active_group->tabBar()->update();
+        window.active_group = neighbor;
+        neighbor->tabBar()->update();
         show_active_tab(window);
     }
 
@@ -1721,9 +1779,12 @@ static void remove_group(EditorWindow &window, TabGroup *group)
     grandparent->setSizes(outer_sizes);
 }
 
-static bool is_only_group(const EditorWindow &window, const TabGroup *group)
+// A window keeps one group at least, beside any panes that aren't tabs.
+static bool is_last_group(const EditorWindow &window)
 {
-    return window.root_splitter->count() == 1 && window.root_splitter->widget(0) == group;
+    std::vector<TabGroup *> groups;
+    collect_groups(window.root_splitter, groups);
+    return groups.size() == 1;
 }
 
 // Takes a tab's view out of its group, which closes when it's left empty, unless it's the window's only group.
@@ -1731,9 +1792,11 @@ static void take_tab(EditorWindow &window, TextView *view)
 {
     TabGroup *group = group_of(view);
     group->removeTab(group->indexOf(view));
-    if (group->count() == 0 && !is_only_group(window, group))
+    if (group->count() == 0 && !is_last_group(window))
         remove_group(window, group);
 }
+
+static void close_tab(EditorWindow &window, TextView *view, bool ask);
 
 // The window stops pointing at a tab that's closing or leaving it: the tab its run came from, and the tab the find
 // bar counted.
@@ -1754,6 +1817,17 @@ static void move_tab(TextView *view, TabGroup *group, int index)
     if (source == group && index > group->indexOf(view))
         index -= 1;
 
+    // A group shows a document once. Moved into a group that shows its document already, a view closes, and the one
+    // there shows instead, as in Visual Studio Code.
+    for (int each = 0; each < group->count(); ++each) {
+        TextView *there = static_cast<TextView *>(group->widget(each));
+        if (there != view && &there->document == &view->document) {
+            close_tab(from, view, false);
+            select_tab(to, there);
+            return;
+        }
+    }
+
     take_tab(from, view);
     if (&from != &to) {
         forget_tab(from, view);
@@ -1769,20 +1843,26 @@ static void move_tab(TextView *view, TabGroup *group, int index)
     view->setFocus();
 }
 
-// Split Right and Split Down: the current tab moves into a new group beside its own, which a group's only tab can't.
+// Split Right and Split Down, Visual Studio Code's Split Editor: a new group beside the active one shows the current
+// tab's document in a second view, at the same place.
 static void split_active_group(EditorWindow &window, Qt::Orientation orientation)
 {
     TextView *view = active_view(window);
-    if (!view || window.active_group->count() < 2)
+    if (!view)
         return;
 
-    move_tab(view, split_group(window, window.active_group, orientation, true), 0);
+    TabGroup *group = split_group(window, window.active_group, orientation, true);
+    TextView *copy = add_document_view(window, *group, view->document);
+    set_selection(*copy, view->anchor, view->caret);
+    set_top_line(*copy, view->top_line, 0);
+    select_tab(window, copy);
 }
 
-// Closes a tab, after asking about its changes unless ask is false. Focus stays in the window's tabs.
+// Closes a tab, after asking about its changes unless ask is false or another view of its document stays open. Focus
+// stays in the window's tabs.
 static void close_tab(EditorWindow &window, TextView *view, bool ask)
 {
-    if (ask && !confirm_close_tab(window, view))
+    if (ask && view->document.views.size() == 1 && !confirm_close_tab(window, view))
         return;
 
     forget_tab(window, view);
@@ -1807,7 +1887,7 @@ static void quit_application(EditorWindow &window)
 
     if (!end_session()) {
         for (EditorWindow *each : windows) {
-            if (!confirm_close(*each))
+            if (!confirm_close(*each, true))
                 return;
         }
     }
@@ -2570,11 +2650,11 @@ static void run_current_file(EditorWindow &window)
     show_output(window);
     window.run_view = view;
     window.run_path = saved_path(*view);
-    if (window.run_path.isEmpty() || view->text.modified || view->file_missing) {
+    if (window.run_path.isEmpty() || view->text.modified || view->document.file_missing) {
         QByteArray bytes = source_bytes(*view);
-        run_file(*window.run_pane, view->text.language, window.run_path, view->name, &bytes);
+        run_file(*window.run_pane, view->text.language, window.run_path, view->document.name, &bytes);
     } else {
-        run_file(*window.run_pane, view->text.language, window.run_path, view->name, nullptr);
+        run_file(*window.run_pane, view->text.language, window.run_path, view->document.name, nullptr);
     }
 }
 
@@ -2786,10 +2866,30 @@ static uint32_t restored_offset(const TextView &view, int offset)
 // changes is left out, since there's nothing in it to keep.
 static void restore_tab(EditorWindow &window, const SessionTab &tab, const QString &name)
 {
+    // A document an earlier tab opened, with this tab's draft, or without a draft this tab's file, gets another view.
+    TextDocument *shown = nullptr;
+    QString path = tab.draft_number == 0 && !tab.file_path.isEmpty() ? resolved_path(QFileInfo(tab.file_path)) : QString();
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *each = dynamic_cast<EditorWindow *>(widget);
+        std::vector<TabGroup *> groups;
+        if (each)
+            collect_groups(each->root_splitter, groups);
+        for (TabGroup *group : groups) {
+            for (int index = 0; index < group->count() && !shown; ++index) {
+                TextDocument &document = static_cast<TextView *>(group->widget(index))->document;
+                bool is_draft = tab.draft_number > 0 && document.draft_number == uint32_t(tab.draft_number);
+                if (is_draft || (!path.isEmpty() && document.draft_number == 0 && document.file_path == path))
+                    shown = &document;
+            }
+        }
+    }
+
     QFile draft(draft_path(uint32_t(tab.draft_number)));
-    bool has_draft = tab.draft_number > 0 && draft.open(QIODevice::ReadOnly);
+    bool has_draft = !shown && tab.draft_number > 0 && draft.open(QIODevice::ReadOnly);
     TextView *view;
-    if (!has_draft) {
+    if (shown) {
+        view = add_document_view(window, *window.active_group, *shown);
+    } else if (!has_draft) {
         QString error;
         view = open_file(window, tab.file_path, error);
         if (!view)
@@ -2799,17 +2899,17 @@ static void restore_tab(EditorWindow &window, const SessionTab &tab, const QStri
     } else {
         QFileInfo info(tab.file_path);
         view = add_tab(window, info.fileName(), QString::fromUtf8(draft.readAll()), info.absoluteFilePath(), resolved_path(info));
-        view->file_format = tab.file_format;
-        view->file_stamp = tab.file_stamp;
+        view->document.file_format = tab.file_format;
+        view->document.file_stamp = tab.file_stamp;
     }
 
-    if (tab.mode != Language::Count)
-        set_language_mode(*view, tab.mode);
+    if (!shown && tab.mode != Language::Count)
+        set_language_mode(view->document, tab.mode);
     if (has_draft) {
         if (tab.is_modified)
-            mark_view_modified(*view);
-        view->draft_number = uint32_t(tab.draft_number);
-        view->draft_text_version = view->text_version;
+            mark_document_modified(view->document);
+        view->document.draft_number = uint32_t(tab.draft_number);
+        view->document.draft_text_version = view->document.text_version;
     }
 
     set_selection(*view, restored_offset(*view, tab.anchor), restored_offset(*view, tab.caret));
@@ -2836,7 +2936,7 @@ static void show_restored_window(EditorWindow &window, TabGroup *active)
     } else {
         window.active_group = active ? active : groups[0];
         for (TabGroup *group : groups) {
-            if (group->count() == 0 && !is_only_group(window, group))
+            if (group->count() == 0 && !is_last_group(window))
                 remove_group(window, group);
         }
     }
@@ -2977,7 +3077,7 @@ void EditorWindow::command_chosen(QAction *action)
         case COMMAND_CLOSE_TAB:
             if (view)
                 close_tab(*this, view, true);
-            else if (!is_only_group(*this, active_group))
+            else if (!is_last_group(*this))
                 remove_group(*this, active_group);
             break;
 
@@ -3063,6 +3163,31 @@ void EditorWindow::command_chosen(QAction *action)
     }
 }
 
+// Control+1 to 9 go to the groups in the order they're on screen, as in Visual Studio Code. A number past the last
+// group splits the current tab to the right. The keys come here when the widget with focus doesn't take them, so they
+// need no menu items, which cost memory in every window.
+void EditorWindow::keyPressEvent(QKeyEvent *event)
+{
+    int number = event->key() - Qt::Key_0;
+    if (event->modifiers() != Qt::ControlModifier || number < 1 || number > 9) {
+        QMainWindow::keyPressEvent(event);
+        return;
+    }
+
+    std::vector<TabGroup *> groups;
+    collect_groups(root_splitter, groups);
+    if (size_t(number) > groups.size()) {
+        split_active_group(*this, Qt::Horizontal);
+    } else {
+        set_active_group(*this, groups[size_t(number) - 1]);
+        if (active_view(*this))
+            active_view(*this)->setFocus();
+        else
+            active_group->setFocus();
+    }
+    event->accept();
+}
+
 // The group with focus, or the group of the tab with focus, becomes the active group.
 void EditorWindow::focus_changed(QWidget *, QWidget *now)
 {
@@ -3076,9 +3201,12 @@ void EditorWindow::focus_changed(QWidget *, QWidget *now)
     }
 }
 
-// A tab coming into view shows its file as it is on disk now. A group not yet in a window has nothing to show.
+// A tab coming into view, in any group, takes up the settings, which may have changed while it was hidden, and shows
+// its file as it is on disk now. A group not yet in a window has nothing else to show.
 void TabGroup::tab_changed()
 {
+    if (currentWidget())
+        show_settings_in_view(*static_cast<TextView *>(currentWidget()));
     check_files_on_disk(false);
     EditorWindow *window = dynamic_cast<EditorWindow *>(this->window());
     if (window && window->active_group == this)
@@ -3328,7 +3456,7 @@ static void drop_tab(TextView *view, DropTarget target, TabGroup *group, int ind
         }
     }
 
-    bool is_from_empty = is_only_group(from, from.active_group) && from.active_group->count() == 0;
+    bool is_from_empty = is_last_group(from) && from.active_group->count() == 0;
     if (&window_of(view) != &from && is_from_empty && !(from.run_pane && from.run_pane->isVisible())) {
         from.close_approved = true;
         from.close();
@@ -3438,7 +3566,7 @@ void EditorWindow::language_chosen(int row)
     if (!view)
         return;
 
-    set_language_mode(*view, Language(language_picker->itemData(row).toInt()));
+    set_language_mode(view->document, Language(language_picker->itemData(row).toInt()));
     update_language_picker(*this);
     view->setFocus();
 }
@@ -3513,7 +3641,7 @@ void EditorWindow::closeEvent(QCloseEvent *event)
     }
 
     bool may_close = close_approved || (is_last_window && end_session());
-    if (!may_close && !confirm_close(*this)) {
+    if (!may_close && !confirm_close(*this, false)) {
         event->ignore();
         return;
     }
@@ -3638,7 +3766,7 @@ void EditorWindow::run_vim_action()
 
         // :w with a name writes a copy there, next to the file.
         case Vim::Action::WriteCopy: {
-            QString path = QFileInfo(view->file_path).dir().absoluteFilePath(qstring_of(view->vim_action_text));
+            QString path = QFileInfo(view->document.file_path).dir().absoluteFilePath(qstring_of(view->vim_action_text));
             QString error = write_file(*view, path);
             if (!error.isEmpty())
                 show_warning(*this, QStringLiteral("Could Not Save"), QStringLiteral("%1 — %2").arg(QDir::toNativeSeparators(path), error), QString());
