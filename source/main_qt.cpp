@@ -16,10 +16,12 @@
 #include "Run.cpp"
 #include "Search.cpp"
 #include "Settings.cpp"
+#include "Markdown.cpp"
 
 // Qt platform layer.
 #include "qt/RunPane.cpp"
 #include "qt/TextView.cpp"
+#include "qt/MarkdownPreview.cpp"
 #include "qt/Window.cpp"
 
 #include <QLockFile>

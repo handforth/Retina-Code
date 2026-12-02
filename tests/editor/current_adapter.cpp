@@ -13,8 +13,10 @@
 #include "Run.cpp"
 #include "Search.cpp"
 #include "Settings.cpp"
+#include "Markdown.cpp"
 #include "qt/RunPane.cpp"
 #include "qt/TextView.cpp"
+#include "qt/MarkdownPreview.cpp"
 #include "qt/Window.cpp"
 
 #include "editor_test.cpp"

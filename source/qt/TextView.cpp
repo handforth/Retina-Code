@@ -383,18 +383,17 @@ static bool composing_on(const TextView &view, uint32_t line)
 // Syntax colors.
 //
 
-// A theme color as the editor draws it, with the appearance sliders applied: contrast against the paper, then
-// brightness, then saturation. Every color the editor draws goes through here, background and gutter as much as text,
-// as the AppKit editor filters every pixel it draws. The filter is linear, so filtering each color before drawing
-// gives what filtering the drawn pixels would.
-static QColor editor_color(const TextView &view, Col32 color)
+// A theme color with the appearance sliders applied: contrast against the paper, then brightness, then saturation.
+// Every color the editor and the Markdown preview draw goes through here, backgrounds as much as text, as the AppKit
+// editor filters every pixel it draws. The filter is linear, so filtering each color before drawing gives what
+// filtering the drawn pixels would.
+static QColor appearance_color(const Theme &theme, const TextAppearance &appearance, Col32 color)
 {
-    const TextAppearance &appearance = view.appearance;
     if (appearance.saturation == 100 && appearance.brightness == 100 && appearance.contrast == 100)
         return qt_color(color);
 
     double gray = color_luminance(color);
-    double background = color_luminance(view.theme->paper);
+    double background = color_luminance(theme.paper);
     double brightness = appearance.brightness / 100.0;
     double saturation = appearance.saturation / 100.0;
     double adjusted_gray = (background + (gray - background) * (appearance.contrast / 100.0)) * brightness;
@@ -404,6 +403,11 @@ static QColor editor_color(const TextView &view, Col32 color)
         channel = qBound(0, qRound(adjusted_gray + (channel - gray) * saturation * brightness), 255);
 
     return QColor(channels[0], channels[1], channels[2], ColorAlpha(color));
+}
+
+static QColor editor_color(const TextView &view, Col32 color)
+{
+    return appearance_color(*view.theme, view.appearance, color);
 }
 
 // The formats QSyntaxHighlighter gave each kind of token, with the theme's colors and the appearance applied. Plain
