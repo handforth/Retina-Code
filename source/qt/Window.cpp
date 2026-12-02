@@ -90,8 +90,8 @@ static const QPointF CLOSE_CROSS[12] = {
     {3, 2}, {2, 3}, {0, 1}, {-2, 3}, {-3, 2}, {-1, 0},
 };
 
-// The title bar close icon: the × a tab's close button draws, half as big again in a 16 px icon, drawn at the icon's
-// size in device pixels, so it's sharp at any display scale. It's fainter when not hovered, as a tab's is.
+// The title bar close icon: the × a tab's close button draws, at its size, in the middle of the icon, drawn in device
+// pixels, so it's sharp at any display scale. It's fainter when not hovered, as a tab's is.
 struct CloseIconEngine : QIconEngine {
     QColor color;
 
@@ -104,7 +104,6 @@ struct CloseIconEngine : QIconEngine {
         painter->setPen(Qt::NoPen);
         painter->setBrush(tint);
         painter->translate(QRectF(rect).center());
-        painter->scale(rect.width() * 1.5 / 16, rect.height() * 1.5 / 16);
         painter->drawPolygon(CLOSE_CROSS, 12);
         painter->restore();
     }
@@ -138,15 +137,13 @@ struct ApplicationStyle : QProxyStyle {
 
     // A combo box's list opens below the box, or above it without room, rather than over it with the current item
     // on the box, so the arrow keys go down the list from the box. A tree's selected row is highlighted across,
-    // indentation and arrow too. A dock's title bar buttons have no frame, which would shrink their icons to 10 px.
+    // indentation and arrow too.
     int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget, QStyleHintReturn *returned) const override
     {
         if (hint == SH_ComboBox_Popup)
             return 0;
         if (hint == SH_ItemView_ShowDecorationSelected)
             return 1;
-        if (hint == SH_DockWidget_ButtonsHaveFrame)
-            return 0;
         return QProxyStyle::styleHint(hint, option, widget, returned);
     }
 
@@ -242,11 +239,11 @@ struct ApplicationStyle : QProxyStyle {
     }
 
     // Fusion insets tab labels and buttons by half of these spaces. A dock's title bar button, the output pane's
-    // close button, is its 16 px icon and 2 px around it, a little bigger than a tab's.
+    // close button, is its 10 px framed icon and 4 px around it: 18 px square, as a tab's is.
     int pixelMetric(PixelMetric metric, const QStyleOption *option, const QWidget *widget) const override
     {
         if (metric == PM_DockWidgetTitleBarButtonMargin)
-            return 2;
+            return 4;
 
         int size = 0;
         switch (metric) {
