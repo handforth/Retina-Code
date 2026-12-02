@@ -19,6 +19,7 @@
 #include <QAbstractScrollArea>
 #include <QAccessible>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDialog>
@@ -33,8 +34,6 @@
 #include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QLabel>
-#include <QLineEdit>
-#include <QListView>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMenuBar>
@@ -42,10 +41,12 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPixmap>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <QScreen>
 #include <QScrollBar>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStatusBar>
 #include <QStyleHints>
 #include <QTabWidget>
@@ -1861,14 +1862,18 @@ static void press_key(QWidget *window, int key)
     process_events();
 }
 
-// Answers the open modal dialog: a message box gets the button named, a file dialog the path or "cancel", and the
-// theme picker "<filter> <downs> ok|cancel", which types the filter, presses Down, then Return or Escape. A click
-// that closes a dialog runs after this returns, because it may open the next dialog. A dialog is answered once: one
-// that opened another, like Save As asking to replace a file, is still modal for a moment after the other closes.
+// Answers the open modal dialog: a message box gets the button named, and a file dialog the path or "cancel". Other
+// dialogs, like the settings window, the steps drive themselves. A click that closes a dialog runs after this
+// returns, because it may open the next dialog. A dialog is answered once: one that opened another, like Save As
+// asking to replace a file, is still modal for a moment after the other closes.
 static void answer_dialog()
 {
     QWidget *modal = QApplication::activeModalWidget();
     if (!modal || modal->property("answered").toBool())
+        return;
+    QMessageBox *box = qobject_cast<QMessageBox *>(modal);
+    QFileDialog *files = qobject_cast<QFileDialog *>(modal);
+    if (!box && !files)
         return;
     modal->setProperty("answered", true);
 
@@ -1879,7 +1884,6 @@ static void answer_dialog()
     }
     QString answer = dialog_answers.takeFirst();
 
-    QMessageBox *box = qobject_cast<QMessageBox *>(modal);
     if (box) {
         window_print(QStringLiteral("message %1: %2 [%3] -> %4").arg(box->windowTitle(), box->text(), box->detailedText(), answer));
         QMessageBox::StandardButton button = QMessageBox::Ok;
@@ -1900,7 +1904,6 @@ static void answer_dialog()
         return;
     }
 
-    QFileDialog *files = qobject_cast<QFileDialog *>(modal);
     if (files) {
         window_print(QStringLiteral("file dialog %1 -> %2").arg(files->windowTitle(), answer));
         if (answer == QStringLiteral("cancel")) {
@@ -1911,26 +1914,6 @@ static void answer_dialog()
         }
         return;
     }
-
-    // The theme picker. Return and Escape close it, and nothing opens after it.
-    QStringList parts = answer.split(u' ');
-    QLineEdit *filter = modal->findChild<QLineEdit *>();
-    QListView *list = modal->findChild<QListView *>();
-    QWindowSystemInterface::handleFocusWindowChanged(modal->windowHandle(), Qt::ActiveWindowFocusReason);
-    process_events();
-    for (QChar character : parts[0])
-        filter->insert(QString(character));
-    for (int index = 0; index < parts[1].toInt(); ++index)
-        press_key(modal, Qt::Key_Down);
-
-    int shown = 0;
-    for (int row = 0; row < list->model()->rowCount(); ++row) {
-        if (!list->isRowHidden(row))
-            shown += 1;
-    }
-    window_print(QStringLiteral("theme picker \"%1\": %2, %3 shown, filter focused %4 -> %5")
-                     .arg(parts[0], list->currentIndex().data().toString()).arg(shown).arg(int(filter->hasFocus())).arg(parts[2]));
-    press_key(modal, parts[2] == QStringLiteral("ok") ? Qt::Key_Return : Qt::Key_Escape);
 }
 
 static void record_menus(QWidget *window)
@@ -2128,16 +2111,41 @@ static void click_link(QWidget *window, const char *start)
     window_print(QStringLiteral("no link starting with ") + QString::fromUtf8(start));
 }
 
-static void record_appearance(QDialog *dialog)
+// The settings window that's open, or null.
+static QDialog *open_settings_window(QWidget *window)
+{
+    QList<QDialog *> dialogs = window->findChildren<QDialog *>();
+    for (QDialog *dialog : dialogs) {
+        if (dialog->isVisible() && dialog->windowTitle() == QStringLiteral("Settings"))
+            return dialog;
+    }
+    return nullptr;
+}
+
+// What the settings window's controls show, and whether Apply has anything to do.
+static void record_settings_window(QDialog *settings)
 {
     QStringList parts;
-    QList<QLabel *> labels = dialog->findChildren<QLabel *>();
-    for (QLabel *label : labels)
-        parts.append(label->text());
-    QList<QSlider *> sliders = dialog->findChildren<QSlider *>();
+    parts.append(settings->findChild<QComboBox *>()->currentText());
+    parts.append(settings->findChild<QSpinBox *>()->text());
+    QList<QSlider *> sliders = settings->findChildren<QSlider *>();
     for (QSlider *slider : sliders)
         parts.append(QString::number(slider->value()));
-    window_print(QStringLiteral("text appearance ") + parts.join(QStringLiteral(" | ")));
+    QList<QCheckBox *> boxes = settings->findChildren<QCheckBox *>();
+    for (QCheckBox *box : boxes)
+        parts.append(box->text().remove(u'&') + (box->isChecked() ? QStringLiteral(" on") : QStringLiteral(" off")));
+    QPushButton *apply = settings->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Apply);
+    parts.append(apply->isEnabled() ? QStringLiteral("Apply enabled") : QStringLiteral("Apply disabled"));
+    window_print(QStringLiteral("settings window ") + parts.join(QStringLiteral(" | ")));
+}
+
+// Lets the windows take up a change, which they do 40 ms after the settings window's controls change.
+static void let_settings_show()
+{
+    QElapsedTimer settle;
+    settle.start();
+    while (settle.elapsed() < 100)
+        run_events_briefly();
 }
 
 static int run_window(const char *output_path)
@@ -2262,40 +2270,56 @@ static int run_window(const char *output_path)
     record_window(window, "show completions");
     send_key(current_editor(window), Qt::Key_Escape, Qt::NoModifier, key_text(Qt::Key_Escape));
 
-    // The theme picker previews as you go and keeps the theme only on OK.
-    dialog_answers << QStringLiteral("sol 1 ok");
-    trigger(window, "Editor &Theme…");
-    record_window(window, "pick a theme");
-    adapter_record_settings();
-    dialog_answers << QStringLiteral("dark 2 cancel");
-    trigger(window, "Editor &Theme…");
-    dialog_answers << QStringLiteral("zzz 0 cancel");
-    trigger(window, "Editor &Theme…");
-    record_window(window, "cancel the theme picker");
-    adapter_record_settings();
+    // The settings window: changes show at once, Apply keeps them, Cancel puts back what was kept, and OK keeps and
+    // closes. It's modal but opens without waiting, so the steps drive its controls.
+    trigger(window, "&Settings…");
+    QDialog *settings = open_settings_window(window);
+    if (!settings) {
+        window_print(QStringLiteral("no settings window"));
+    } else {
+        record_settings_window(settings);
+        QComboBox *themes = settings->findChild<QComboBox *>();
+        themes->setCurrentIndex(themes->findText(QStringLiteral("Solarized Light")));
+        let_settings_show();
+        record_window(window, "pick a theme");
+        adapter_record_settings();
+        settings->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Apply)->click();
+        record_settings_window(settings);
+        adapter_record_settings();
 
-    // Text appearance: sliders, Reset, and the settings saved when the panel closes.
-    trigger(window, "&Text Appearance…");
-    QDialog *appearance = nullptr;
-    QList<QDialog *> dialogs = window->findChildren<QDialog *>();
-    for (QDialog *dialog : dialogs) {
-        if (dialog->isVisible() && dialog->findChild<QSlider *>())
-            appearance = dialog;
+        QList<QSlider *> sliders = settings->findChildren<QSlider *>();
+        sliders[0]->setValue(40);
+        sliders[3]->setValue(120);
+        settings->findChild<QSpinBox *>()->setValue(16);
+        settings->findChildren<QCheckBox *>()[0]->setChecked(false);
+        themes->setCurrentIndex(themes->findText(QStringLiteral("Dracula")));
+        let_settings_show();
+        record_settings_window(settings);
+        record_window(window, "change every setting");
+        settings->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
+        process_events();
+        record_window(window, "cancel the settings");
+        adapter_record_settings();
+
+        // Reset puts the text rendering sliders back, and OK keeps what's there.
+        trigger(window, "&Settings…");
+        settings = open_settings_window(window);
+        record_settings_window(settings);
+        sliders = settings->findChildren<QSlider *>();
+        sliders[1]->setValue(130);
+        QList<QPushButton *> buttons = settings->findChildren<QPushButton *>();
+        for (QPushButton *button : buttons) {
+            if (button->text() == QStringLiteral("&Reset"))
+                button->click();
+        }
+        sliders[0]->setValue(25);
+        record_settings_window(settings);
+        settings->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        let_settings_show();
+        window_print(QStringLiteral("settings window open after OK: %1").arg(int(open_settings_window(window) != nullptr)));
+        record_window(window, "keep the settings with OK");
+        adapter_record_settings();
     }
-    QList<QSlider *> sliders = appearance->findChildren<QSlider *>();
-    sliders[0]->setValue(40);
-    sliders[3]->setValue(120);
-    QElapsedTimer settle;
-    settle.start();
-    while (settle.elapsed() < 100)
-        run_events_briefly();
-    record_appearance(appearance);
-    appearance->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Reset)->click();
-    record_appearance(appearance);
-    sliders[1]->setValue(130);
-    appearance->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Close)->click();
-    record_window(window, "text appearance");
-    adapter_record_settings();
 
     // A second window, closed again.
     trigger(window, "New &Window");

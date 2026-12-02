@@ -2,6 +2,7 @@
 // the run pane. main_qt.cpp includes RunPane.cpp and TextView.cpp before this file.
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDialog>
@@ -12,6 +13,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -28,6 +30,9 @@
 #include <QPushButton>
 #include <QSaveFile>
 #include <QSlider>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QStyleHints>
@@ -175,15 +180,19 @@ static void use_dark_widgets(QApplication &application)
 {
     application.setStyle(new DocumentTabStyle);
     application.styleHints()->setColorScheme(Qt::ColorScheme::Dark);
-    if (application.palette().color(QPalette::Window).lightness() < 128)
-        return;
+    if (application.palette().color(QPalette::Window).lightness() >= 128) {
+        QPalette palette(QColor(53, 53, 53), QColor(35, 35, 35));
+        palette.setColor(QPalette::Base, QColor(27, 27, 27));
+        palette.setColor(QPalette::AlternateBase, QColor(41, 41, 41));
+        palette.setColor(QPalette::Highlight, QColor(48, 98, 155));
+        palette.setColor(QPalette::HighlightedText, Qt::white);
+        application.setPalette(palette);
+    }
 
-    QPalette palette(QColor(53, 53, 53), QColor(35, 35, 35));
-    palette.setColor(QPalette::Base, QColor(27, 27, 27));
-    palette.setColor(QPalette::AlternateBase, QColor(41, 41, 41));
-    palette.setColor(QPalette::Highlight, QColor(48, 98, 155));
-    palette.setColor(QPalette::HighlightedText, Qt::white);
-    application.setPalette(palette);
+    // Windows' dark theme gives check boxes and radio buttons a palette made for its own style, whose base is the
+    // accent color, and Fusion fills every box with the base, checked or not. They take the application's palette.
+    application.setPalette(application.palette(), "QCheckBox");
+    application.setPalette(application.palette(), "QRadioButton");
 }
 
 //
@@ -265,13 +274,14 @@ static const AppearanceControl APPEARANCE_CONTROLS[APPEARANCE_CONTROL_COUNT] = {
 // What the menu items do. Each item carries its command as its data.
 enum Command {
     COMMAND_NONE,
-    COMMAND_NEW_TAB, COMMAND_NEW_WINDOW, COMMAND_OPEN, COMMAND_SAVE, COMMAND_SAVE_AS, COMMAND_CLOSE_TAB, COMMAND_RUN, COMMAND_EXIT,
+    COMMAND_NEW_TAB, COMMAND_NEW_WINDOW, COMMAND_OPEN, COMMAND_SAVE, COMMAND_SAVE_AS, COMMAND_CLOSE_TAB, COMMAND_RUN, COMMAND_SETTINGS,
+    COMMAND_EXIT,
     COMMAND_UNDO, COMMAND_REDO, COMMAND_CUT, COMMAND_COPY, COMMAND_PASTE, COMMAND_SELECT_ALL, COMMAND_TOGGLE_COMMENT,
     COMMAND_SHOW_COMPLETIONS, COMMAND_FIND, COMMAND_FIND_NEXT, COMMAND_FIND_PREVIOUS, COMMAND_REPLACE, COMMAND_REPLACE_MATCH,
     COMMAND_REPLACE_ALL, COMMAND_CLOSE_FIND,
     COMMAND_CURSOR_ABOVE, COMMAND_CURSOR_BELOW, COMMAND_CURSORS_TO_LINE_ENDS, COMMAND_NEXT_OCCURRENCE, COMMAND_ALL_OCCURRENCES,
     COMMAND_UNDO_CURSORS,
-    COMMAND_ZOOM_IN, COMMAND_ZOOM_OUT, COMMAND_RESET_ZOOM, COMMAND_THEME, COMMAND_TEXT_APPEARANCE, COMMAND_OUTPUT,
+    COMMAND_ZOOM_IN, COMMAND_ZOOM_OUT, COMMAND_RESET_ZOOM, COMMAND_OUTPUT,
     COMMAND_LINE_NUMBERS, COMMAND_VIM_MODE,
 };
 
@@ -311,12 +321,6 @@ struct EditorWindow : QMainWindow {
     bool close_approved = false;             // Exit asked about every changed tab already
     QStringList dropped_paths;               // files dropped on the window, which open once the drop is done
 
-    // The text appearance panel, made the first time it shows.
-    QDialog *appearance_panel = nullptr;
-    QSlider *appearance_sliders[APPEARANCE_CONTROL_COUNT] = {};
-    QLabel *appearance_numbers[APPEARANCE_CONTROL_COUNT] = {};
-    int appearance_timer = 0;                // shows and saves the appearance a moment after a slider moves
-
     // The run pane, made for the first run, and the tab that run came from until the tab closes.
     RunPane *run_pane = nullptr;
     TextView *run_view = nullptr;
@@ -334,9 +338,6 @@ struct EditorWindow : QMainWindow {
     void tab_changed();
     void tab_close_requested(int index);
     void language_chosen(int row);
-    void appearance_slider_moved();
-    void appearance_reset();
-    void show_appearance_changes();
     void open_dropped_files();
     void run_vim_action();
     void find_query_changed();
@@ -662,17 +663,22 @@ static void replace_match(EditorWindow &window)
     select_match(*view, window.find_expression, selection_end(*view), false);
 }
 
+// A view takes up the settings as they are now: a tab as it's shown, and the settings window's preview.
+static void show_settings_in_view(TextView &view)
+{
+    apply_appearance(view, *current_theme, editor_settings.text_appearance);
+    apply_font_size(view, editor_settings.font_size);
+    set_line_numbers_shown(view, editor_settings.show_line_numbers);
+    set_vim_mode(view, editor_settings.vim_mode);
+}
+
 // The window shows the current tab in its title, the language picker, and the status bar. The tab takes up the
 // settings, which may have changed while it was hidden, and the find bar's search.
 static void show_active_tab(EditorWindow &window)
 {
     TextView *view = active_view(window);
-    if (view) {
-        apply_appearance(*view, *current_theme, editor_settings.text_appearance);
-        apply_font_size(*view, editor_settings.font_size);
-        set_line_numbers_shown(*view, editor_settings.show_line_numbers);
-        set_vim_mode(*view, editor_settings.vim_mode);
-    }
+    if (view)
+        show_settings_in_view(*view);
     if (window.find_bar) {
         window.counted_view = nullptr;
         show_find_matches(window);
@@ -1341,159 +1347,301 @@ static const Theme &find_theme(std::string_view name)
     return *monokai;
 }
 
-static void set_theme(const Theme &theme)
-{
-    if (current_theme == &theme)
-        return;
+//
+// The settings window.
+//
 
-    current_theme = &theme;
+// Sections on the left, the section's page on the right with a preview of the editor under it, and OK, Cancel and
+// Apply. Every change shows at once in the preview and in every window; Apply and OK keep the changes in
+// settings.ini, and Cancel or closing the window puts back the kept settings. The window is application-modal, so
+// nothing else changes the settings while it's open, and it lives only while it's open.
+struct SettingsWindow : QDialog {
+    QComboBox *theme_picker = nullptr;
+    QSpinBox *font_size_box = nullptr;
+    QSlider *appearance_sliders[APPEARANCE_CONTROL_COUNT] = {};
+    QLabel *appearance_numbers[APPEARANCE_CONTROL_COUNT] = {};
+    QCheckBox *line_numbers_box = nullptr;
+    QCheckBox *vim_mode_box = nullptr;
+    TextView *preview = nullptr;
+    QPushButton *apply_button = nullptr;
+
+    // The settings in settings.ini, as the window opened or at the last Apply.
+    EditorSettings kept_settings;
+    const Theme *kept_theme = nullptr;
+
+    // Shows changes in every window a moment after the controls change, so a dragged slider restyles every tab at
+    // most once in 40 ms. The preview shows them at once.
+    int show_timer = 0;
+
+    explicit SettingsWindow(QWidget *parent) : QDialog(parent) {}
+    void accept() override;
+    void reject() override;
+    void timerEvent(QTimerEvent *event) override;
+
+    void controls_changed();
+    void reset_text_rendering();
+    void apply_settings();
+};
+
+// A group box holding a form, which a page lays out from the top.
+static QFormLayout *add_settings_group(QVBoxLayout *page, const char *title)
+{
+    QGroupBox *group = new QGroupBox(QString::fromLatin1(title));
+    page->addWidget(group);
+    return new QFormLayout(group);
+}
+
+static void show_settings_window(EditorWindow &window)
+{
+    SettingsWindow *settings = new SettingsWindow(&window);
+    settings->setAttribute(Qt::WA_DeleteOnClose);
+    settings->setWindowModality(Qt::ApplicationModal);
+    settings->setWindowTitle(QStringLiteral("Settings"));
+    settings->kept_settings = editor_settings;
+    settings->kept_theme = current_theme;
+
+    // The pages, one a section.
+    QStackedWidget *pages = new QStackedWidget;
+    QWidget *appearance_page = new QWidget;
+    QWidget *text_page = new QWidget;
+    QWidget *editor_page = new QWidget;
+    pages->addWidget(appearance_page);
+    pages->addWidget(text_page);
+    pages->addWidget(editor_page);
+
+    // Appearance: the color theme, light ones then dark ones under headings, each list alphabetical, as AppKit's
+    // theme menu lists them. A heading can't be chosen, and the arrow keys pass over it.
+    QVBoxLayout *appearance = new QVBoxLayout(appearance_page);
+    appearance->setContentsMargins(0, 0, 0, 0);
+    QFormLayout *theme_form = add_settings_group(appearance, "Color Theme");
+    QComboBox *theme_picker = new QComboBox;
+    theme_picker->setAccessibleName(QStringLiteral("Color theme"));
+    theme_picker->setMaxVisibleItems(24);
+    QStandardItemModel *theme_rows = static_cast<QStandardItemModel *>(theme_picker->model());
+    QFont heading_font = theme_picker->font();
+    heading_font.setBold(true);
+    for (int dark = 0; dark < 2; ++dark) {
+        if (dark)
+            theme_picker->insertSeparator(theme_picker->count());
+        theme_picker->addItem(QString::fromLatin1(dark ? "Dark" : "Light"), -1);
+        QStandardItem *heading = theme_rows->item(theme_picker->count() - 1);
+        heading->setFlags(Qt::NoItemFlags);
+        heading->setFont(heading_font);
+
+        int first = theme_picker->count();
+        for (int index = 0; index < THEME_COUNT; ++index) {
+            if (themes[index].dark != bool(dark))
+                continue;
+            QString name = QString::fromLatin1(themes[index].name);
+            int row = first;
+            while (row < theme_picker->count() && theme_picker->itemText(row).compare(name, Qt::CaseInsensitive) < 0)
+                row += 1;
+            theme_picker->insertItem(row, name, index);
+        }
+    }
+    theme_picker->setCurrentIndex(theme_picker->findData(int(current_theme - themes)));
+    theme_form->addRow(QStringLiteral("Theme:"), theme_picker);
+
+    QFormLayout *font_form = add_settings_group(appearance, "Font");
+    QSpinBox *font_size_box = new QSpinBox;
+    font_size_box->setRange(MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
+    font_size_box->setSuffix(QStringLiteral(" px"));
+    font_size_box->setValue(editor_settings.font_size);
+    font_size_box->setAccessibleName(QStringLiteral("Font size"));
+    font_size_box->setToolTip(QStringLiteral("Editor font size in logical pixels, before display scaling."));
+    font_form->addRow(QStringLiteral("Size:"), font_size_box);
+    appearance->addStretch(1);
+
+    // Text Rendering: a slider for each control, with its value beside it, and Reset.
+    QVBoxLayout *text = new QVBoxLayout(text_page);
+    text->setContentsMargins(0, 0, 0, 0);
+    QFormLayout *text_form = add_settings_group(text, "Text Rendering");
+    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
+        const AppearanceControl &control = APPEARANCE_CONTROLS[index];
+        QSlider *slider = new QSlider(Qt::Horizontal);
+        slider->setRange(control.minimum, control.maximum);
+        slider->setPageStep(5);
+        slider->setValue(editor_settings.text_appearance.*control.value);
+        slider->setAccessibleName(QString::fromLatin1(control.label));
+        QLabel *number = new QLabel(QString::number(slider->value()) + u'%');
+        number->setMinimumWidth(number->fontMetrics().horizontalAdvance(QStringLiteral("160%")) + 4);
+        number->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        QHBoxLayout *row = new QHBoxLayout;
+        row->addWidget(slider, 1);
+        row->addWidget(number);
+        text_form->addRow(QString::fromLatin1(control.label) + u':', row);
+        settings->appearance_sliders[index] = slider;
+        settings->appearance_numbers[index] = number;
+    }
+    QPushButton *reset = new QPushButton(QStringLiteral("&Reset"));
+    reset->setToolTip(QStringLiteral("Put every text rendering control back to its default."));
+    QHBoxLayout *reset_row = new QHBoxLayout;
+    reset_row->addStretch(1);
+    reset_row->addWidget(reset);
+    text_form->addRow(reset_row);
+    text->addStretch(1);
+
+    // Editor: what shows beside the text, and how keys edit it.
+    QVBoxLayout *editor = new QVBoxLayout(editor_page);
+    editor->setContentsMargins(0, 0, 0, 0);
+    QCheckBox *line_numbers_box = new QCheckBox(QStringLiteral("Show line &numbers"));
+    line_numbers_box->setChecked(editor_settings.show_line_numbers);
+    add_settings_group(editor, "Display")->addRow(line_numbers_box);
+    QCheckBox *vim_mode_box = new QCheckBox(QStringLiteral("&Vim mode"));
+    vim_mode_box->setChecked(editor_settings.vim_mode);
+    vim_mode_box->setToolTip(QStringLiteral("Edit with Vim's modes and keys."));
+    add_settings_group(editor, "Keyboard")->addRow(vim_mode_box);
+    editor->addStretch(1);
+
+    // The preview: the sample's opening lines as the editor shows them, with "active" selected on the caret's line.
+    // It's only a picture, so it has no scroll bars and takes no focus or clicks.
+    QGroupBox *preview_group = new QGroupBox(QStringLiteral("Preview"));
+    QVBoxLayout *preview_layout = new QVBoxLayout(preview_group);
+    TextView *preview = new TextView(QStringLiteral("preview.rs"), QString::fromUtf8(SAMPLE_MAIN), QString(), *current_theme,
+                                     editor_settings.font_size, editor_settings.text_appearance);
+    preview->setFocusPolicy(Qt::NoFocus);
+    preview->viewport()->setAttribute(Qt::WA_TransparentForMouseEvents);
+    preview->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    preview->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    preview->setMinimumHeight(170);
+    uint32_t word = line_start(*preview, 6) + 8;
+    set_selection(*preview, word, word + 6);
+    show_settings_in_view(*preview);
+    preview_layout->addWidget(preview);
+
+    // The sections, beside the page and the preview.
+    QListWidget *sections = new QListWidget;
+    sections->setAccessibleName(QStringLiteral("Sections"));
+    sections->addItem(QStringLiteral("Appearance"));
+    sections->addItem(QStringLiteral("Text Rendering"));
+    sections->addItem(QStringLiteral("Editor"));
+    for (int row = 0; row < sections->count(); ++row) {
+        QListWidgetItem *item = sections->item(row);
+        item->setSizeHint(QSize(sections->fontMetrics().horizontalAdvance(item->text()) + 16, sections->fontMetrics().height() + 10));
+    }
+    sections->setFixedWidth(sections->sizeHintForColumn(0) + 4 * sections->frameWidth() + 24);
+    sections->setCurrentRow(0);
+    QVBoxLayout *right = new QVBoxLayout;
+    right->addWidget(pages);
+    right->addWidget(preview_group, 1);
+    QHBoxLayout *body = new QHBoxLayout;
+    body->addWidget(sections);
+    body->addLayout(right, 1);
+
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply);
+    QVBoxLayout *layout = new QVBoxLayout(settings);
+    layout->addLayout(body, 1);
+    layout->addWidget(buttons);
+
+    settings->theme_picker = theme_picker;
+    settings->font_size_box = font_size_box;
+    settings->line_numbers_box = line_numbers_box;
+    settings->vim_mode_box = vim_mode_box;
+    settings->preview = preview;
+    settings->apply_button = buttons->button(QDialogButtonBox::Apply);
+    settings->apply_button->setEnabled(false);
+
+    // Every control reports to one place, which reads them all.
+    QObject::connect(sections, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
+    QObject::connect(theme_picker, &QComboBox::currentIndexChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(font_size_box, &QSpinBox::valueChanged, settings, &SettingsWindow::controls_changed);
+    for (QSlider *slider : settings->appearance_sliders)
+        QObject::connect(slider, &QSlider::valueChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(line_numbers_box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
+    QObject::connect(vim_mode_box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
+    QObject::connect(reset, &QPushButton::clicked, settings, &SettingsWindow::reset_text_rendering);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, settings, &SettingsWindow::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, settings, &SettingsWindow::reject);
+    QObject::connect(settings->apply_button, &QPushButton::clicked, settings, &SettingsWindow::apply_settings);
+
+    settings->resize(760, 580);
+    settings->show();
+    theme_picker->setFocus();
+}
+
+// The settings become what the controls say, the preview shows them now, and every window a moment later.
+void SettingsWindow::controls_changed()
+{
+    int theme = theme_picker->currentData().toInt();
+    if (theme >= 0)
+        current_theme = &themes[theme];
+    editor_settings.font_size = font_size_box->value();
+    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
+        int value = appearance_sliders[index]->value();
+        editor_settings.text_appearance.*APPEARANCE_CONTROLS[index].value = value;
+        appearance_numbers[index]->setText(QString::number(value) + u'%');
+    }
+    editor_settings.show_line_numbers = line_numbers_box->isChecked();
+    editor_settings.vim_mode = vim_mode_box->isChecked();
+
+    show_settings_in_view(*preview);
+    if (!show_timer)
+        show_timer = startTimer(40);
+
+    // Apply has something to do while the settings differ from the kept ones.
+    bool changed = current_theme != kept_theme || editor_settings.font_size != kept_settings.font_size ||
+                   editor_settings.show_line_numbers != kept_settings.show_line_numbers || editor_settings.vim_mode != kept_settings.vim_mode;
+    for (const AppearanceControl &control : APPEARANCE_CONTROLS)
+        changed = changed || editor_settings.text_appearance.*control.value != kept_settings.text_appearance.*control.value;
+    apply_button->setEnabled(changed);
+}
+
+void SettingsWindow::timerEvent(QTimerEvent *event)
+{
+    if (event->timerId() != show_timer) {
+        QDialog::timerEvent(event);
+        return;
+    }
+
+    killTimer(show_timer);
+    show_timer = 0;
     show_settings_in_every_window();
 }
 
-// The theme picker: a filter field over the list of themes. The windows show each theme as it becomes the current
-// one, and Cancel puts the first one back.
-struct ThemePicker : QDialog {
-    QLineEdit filter;
-    QListWidget list;
-    QPushButton *ok = nullptr;
-
-    explicit ThemePicker(QWidget *parent) : QDialog(parent) {}
-
-    // Up and Down in the filter field move through the list.
-    bool eventFilter(QObject *object, QEvent *event) override
-    {
-        if (object == &filter && event->type() == QEvent::KeyPress) {
-            int key = static_cast<QKeyEvent *>(event)->key();
-            if (key == Qt::Key_Up || key == Qt::Key_Down) {
-                QApplication::sendEvent(&list, event);
-                return true;
-            }
-        }
-
-        return QDialog::eventFilter(object, event);
-    }
-
-    // Lists the themes whose names have the filter in them, and keeps the current one when it's still listed.
-    void filter_changed(const QString &text)
-    {
-        int current = list.currentItem() ? list.currentItem()->data(Qt::UserRole).toInt() : int(current_theme - themes);
-        QStringView query = QStringView(text).trimmed();
-
-        list.clear();
-        int current_row = 0;
-        for (int index = 0; index < THEME_COUNT; ++index) {
-            if (!QLatin1StringView(themes[index].name).contains(query, Qt::CaseInsensitive))
-                continue;
-            if (index == current)
-                current_row = list.count();
-            QListWidgetItem *item = new QListWidgetItem(QString::fromLatin1(themes[index].name), &list);
-            item->setData(Qt::UserRole, index);
-        }
-
-        list.setCurrentRow(current_row);
-        ok->setEnabled(list.count() > 0);
-    }
-
-    void row_changed(int row)
-    {
-        if (row >= 0)
-            set_theme(themes[list.item(row)->data(Qt::UserRole).toInt()]);
-    }
-};
-
-static void show_theme_picker(EditorWindow &window)
+// The sliders go back to their defaults together, as one change.
+void SettingsWindow::reset_text_rendering()
 {
-    const Theme *original = current_theme;
-
-    ThemePicker picker(&window);
-    picker.setWindowTitle(QStringLiteral("Editor Theme"));
-    QVBoxLayout *layout = new QVBoxLayout(&picker);
-    picker.filter.setPlaceholderText(QStringLiteral("Filter themes…"));
-    picker.filter.setAccessibleName(QStringLiteral("Filter themes"));
-    picker.filter.installEventFilter(&picker);
-    layout->addWidget(&picker.filter);
-    picker.list.setAccessibleName(QStringLiteral("Themes"));
-    picker.list.setUniformItemSizes(true);
-    layout->addWidget(&picker.list, 1);
-    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    layout->addWidget(buttons);
-    picker.ok = buttons->button(QDialogButtonBox::Ok);
-    picker.ok->setDefault(true);
-
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &picker, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &picker, &QDialog::reject);
-    QObject::connect(&picker.list, &QListWidget::itemActivated, &picker, &QDialog::accept);
-    QObject::connect(&picker.list, &QListWidget::currentRowChanged, &picker, &ThemePicker::row_changed);
-    QObject::connect(&picker.filter, &QLineEdit::textChanged, &picker, &ThemePicker::filter_changed);
-    picker.filter_changed(QString());
-
-    picker.filter.setFocus();
-    picker.resize(340, 420);
-    picker.move(window.mapToGlobal(QPoint(window.width() - picker.width() - 20, window.menuBar()->height() + 20)));
-    if (picker.exec() != QDialog::Accepted) {
-        set_theme(*original);
-        return;
+    TextAppearance defaults;
+    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
+        QSlider *slider = appearance_sliders[index];
+        slider->blockSignals(true);
+        slider->setValue(defaults.*APPEARANCE_CONTROLS[index].value);
+        slider->blockSignals(false);
     }
-
-    if (current_theme != original)
-        save_settings();
+    controls_changed();
 }
 
-// The text appearance panel: a slider for each control, then Reset and Close. It's made once.
-static void show_text_appearance(EditorWindow &window)
+// The settings as they are become the kept ones, in settings.ini.
+void SettingsWindow::apply_settings()
 {
-    if (!window.appearance_panel) {
-        QDialog *panel = new QDialog(&window, Qt::Tool);
-        panel->setWindowTitle(QStringLiteral("Text Appearance"));
-        QVBoxLayout *layout = new QVBoxLayout(panel);
-        QFormLayout *form = new QFormLayout;
-        layout->addLayout(form);
+    save_settings();
+    kept_settings = editor_settings;
+    kept_theme = current_theme;
+    apply_button->setEnabled(false);
+}
 
-        for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
-            const AppearanceControl &control = APPEARANCE_CONTROLS[index];
-            QSlider *slider = new QSlider(Qt::Horizontal, panel);
-            slider->setRange(control.minimum, control.maximum);
-            slider->setPageStep(5);
-            slider->setMinimumWidth(200);
-            slider->setAccessibleName(QString::fromLatin1(control.label));
-            QObject::connect(slider, &QSlider::valueChanged, &window, &EditorWindow::appearance_slider_moved);
-
-            QLabel *number = new QLabel(panel);
-            number->setMinimumWidth(number->fontMetrics().horizontalAdvance(QStringLiteral("160%")) + 4);
-            number->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            QHBoxLayout *row = new QHBoxLayout;
-            row->addWidget(slider, 1);
-            row->addWidget(number);
-            form->addRow(QString::fromLatin1(control.label), row);
-
-            window.appearance_sliders[index] = slider;
-            window.appearance_numbers[index] = number;
-        }
-
-        QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Reset | QDialogButtonBox::Close, panel);
-        layout->addWidget(buttons);
-        QObject::connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &window, &EditorWindow::appearance_reset);
-        QObject::connect(buttons, &QDialogButtonBox::rejected, panel, &QDialog::reject);
-        QObject::connect(panel, &QDialog::finished, &window, &EditorWindow::show_appearance_changes);
-
-        panel->adjustSize();
-        panel->move(window.mapToGlobal(QPoint(window.width() - panel->width() - 30, 86)));
-        window.appearance_panel = panel;
+void SettingsWindow::accept()
+{
+    apply_settings();
+    if (show_timer) {
+        killTimer(show_timer);
+        show_timer = 0;
+        show_settings_in_every_window();
     }
+    QDialog::accept();
+}
 
-    // The sliders start from the settings, which another window's panel may have changed since this one closed.
-    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
-        int value = editor_settings.text_appearance.*APPEARANCE_CONTROLS[index].value;
-        QSlider *slider = window.appearance_sliders[index];
-        slider->blockSignals(true);
-        slider->setValue(value);
-        slider->blockSignals(false);
-        window.appearance_numbers[index]->setText(QString::number(value) + u'%');
+// Cancel, Escape and the close box: every window goes back to the kept settings.
+void SettingsWindow::reject()
+{
+    if (show_timer) {
+        killTimer(show_timer);
+        show_timer = 0;
     }
-
-    window.appearance_panel->show();
-    window.appearance_panel->raise();
-    window.appearance_panel->activateWindow();
+    editor_settings = kept_settings;
+    current_theme = kept_theme;
+    show_settings_in_every_window();
+    QDialog::reject();
 }
 
 #ifdef Q_OS_WIN
@@ -1703,6 +1851,9 @@ static EditorWindow *create_window()
     file_menu->addSeparator();
     add_command(file_menu, "&Run Current File", COMMAND_RUN, QKeySequence(Qt::CTRL | Qt::Key_R), QKeySequence::UnknownKey)->setAutoRepeat(false);
     file_menu->addSeparator();
+    add_command(file_menu, "&Settings…", COMMAND_SETTINGS, QKeySequence(Qt::CTRL | Qt::Key_Comma), QKeySequence::Preferences)
+        ->setMenuRole(QAction::PreferencesRole);
+    file_menu->addSeparator();
     add_command(file_menu, "E&xit", COMMAND_EXIT, none, QKeySequence::Quit);
 
     QMenu *edit_menu = window->menuBar()->addMenu(QStringLiteral("&Edit"));
@@ -1749,9 +1900,7 @@ static EditorWindow *create_window()
     zoom_in->setShortcuts(zoom_in_keys);
     add_command(view_menu, "Zoom &Out", COMMAND_ZOOM_OUT, none, QKeySequence::ZoomOut);
     add_command(view_menu, "&Reset Zoom", COMMAND_RESET_ZOOM, QKeySequence(Qt::CTRL | Qt::Key_0), QKeySequence::UnknownKey);
-    add_command(view_menu, "Editor &Theme…", COMMAND_THEME, none, QKeySequence::UnknownKey);
     view_menu->addSeparator();
-    add_command(view_menu, "&Text Appearance…", COMMAND_TEXT_APPEARANCE, none, QKeySequence::UnknownKey);
     add_command(view_menu, "&Output", COMMAND_OUTPUT, none, QKeySequence::UnknownKey);
     view_menu->addSeparator();
     window->line_numbers_action = add_command(view_menu, "Show &Line Numbers", COMMAND_LINE_NUMBERS, none, QKeySequence::UnknownKey);
@@ -1938,6 +2087,7 @@ void EditorWindow::command_chosen(QAction *action)
         case COMMAND_SAVE: save_tab(*this, view, false); break;
         case COMMAND_SAVE_AS: save_tab(*this, view, true); break;
         case COMMAND_RUN: run_current_file(*this); break;
+        case COMMAND_SETTINGS: show_settings_window(*this); break;
         case COMMAND_EXIT: quit_application(*this); break;
 
         case COMMAND_CLOSE_TAB:
@@ -2006,8 +2156,6 @@ void EditorWindow::command_chosen(QAction *action)
         case COMMAND_ZOOM_IN: zoom(editor_settings.font_size + 1); break;
         case COMMAND_ZOOM_OUT: zoom(editor_settings.font_size - 1); break;
         case COMMAND_RESET_ZOOM: zoom(EditorSettings().font_size); break;
-        case COMMAND_THEME: show_theme_picker(*this); break;
-        case COMMAND_TEXT_APPEARANCE: show_text_appearance(*this); break;
         case COMMAND_OUTPUT: show_output(*this); break;
 
         // Line numbers and Vim mode are on for every tab or none.
@@ -2050,49 +2198,8 @@ void EditorWindow::language_chosen(int row)
 
 // A slider moved: the appearance takes every slider's value, and the windows show it a moment later, so dragging
 // doesn't restyle the text at every step.
-void EditorWindow::appearance_slider_moved()
-{
-    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
-        int value = appearance_sliders[index]->value();
-        int &kept = editor_settings.text_appearance.*APPEARANCE_CONTROLS[index].value;
-        if (value == kept)
-            continue;
-
-        kept = value;
-        appearance_numbers[index]->setText(QString::number(value) + u'%');
-    }
-
-    if (!appearance_timer)
-        appearance_timer = startTimer(40);
-}
-
-void EditorWindow::appearance_reset()
-{
-    TextAppearance defaults;
-    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index)
-        appearance_sliders[index]->setValue(defaults.*APPEARANCE_CONTROLS[index].value);
-}
-
-// The appearance the sliders set, when they've moved since it was last shown: every window shows it, and it's saved.
-// The timer calls this, and so do closing the panel and the window, which may come before the timer.
-void EditorWindow::show_appearance_changes()
-{
-    if (!appearance_timer)
-        return;
-
-    killTimer(appearance_timer);
-    appearance_timer = 0;
-    show_settings_in_every_window();
-    save_settings();
-}
-
 void EditorWindow::timerEvent(QTimerEvent *event)
 {
-    if (event->timerId() == appearance_timer) {
-        show_appearance_changes();
-        return;
-    }
-
 #ifdef Q_OS_WIN
     if (event->timerId() == memory_timer) {
         update_memory(*this);
@@ -2164,7 +2271,6 @@ void EditorWindow::closeEvent(QCloseEvent *event)
         return;
     }
 
-    show_appearance_changes();
     if (run_pane)
         shut_down_run(*run_pane);
     event->accept();
