@@ -7,8 +7,9 @@
 *.dSYM/
 *.o
 
-# Local release script
+# Local release scripts
 /release.sh
+/release.bat
 
 # Xcode and clangd
 /DerivedData/

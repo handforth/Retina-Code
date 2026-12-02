@@ -267,6 +267,7 @@ struct State {
     bool incrementalSearch = true;
     bool wrapSearch = true;
     bool autoIndent = true;
+    bool useSystemClipboard = false;     // yanks and puts without a register name go through the clipboard
     bool expandTab = false;
     bool number = true;
     bool relativeNumber = false;

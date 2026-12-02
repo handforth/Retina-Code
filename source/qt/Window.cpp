@@ -1,0 +1,2831 @@
+// The editor window: tabs of TextViews, the menus, the status bar, the theme picker, the text appearance panel, and
+// the run pane. main_qt.cpp includes RunPane.cpp and TextView.cpp before this file.
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QDir>
+#include <QDropEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFontComboBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QKeyEvent>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMainWindow>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QPainter>
+#include <QPlainTextEdit>
+#include <QProxyStyle>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QSlider>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QStandardItemModel>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QStyleHints>
+#include <QStyleOption>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QTimer>
+#include <QToolButton>
+#include <QHeaderView>
+#include <QIconEngine>
+#include <QTreeWidget>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <filesystem>
+#include <vector>
+
+// The status bar's memory readout, for working on the editor: on Windows, and not in a release build, which
+// build.bat release makes with RELEASE_BUILD defined.
+#if defined(Q_OS_WIN) && !defined(RELEASE_BUILD)
+#define SHOWS_MEMORY
+#endif
+
+#ifdef SHOWS_MEMORY
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#endif
+
+//
+// The style: Fusion, with flat document tabs, and lists that drop down from their boxes.
+//
+
+// The tab bar a style call is for, when it's a document-mode bar along the top like the window's. The close buttons
+// on its tabs are its children.
+static const QTabBar *document_tab_bar(const QWidget *widget)
+{
+    const QTabBar *bar = qobject_cast<const QTabBar *>(widget);
+    if (!bar && widget)
+        bar = qobject_cast<const QTabBar *>(widget->parentWidget());
+    if (bar && bar->documentMode() && bar->shape() == QTabBar::RoundedNorth)
+        return bar;
+
+    return nullptr;
+}
+
+// The × every close button draws, a tab's and a title bar's, around its center: one filled shape, so both strokes
+// have the same coverage where they cross.
+static const QPointF CLOSE_CROSS[12] = {
+    {-3, -2}, {-2, -3}, {0, -1}, {2, -3}, {3, -2}, {1, 0},
+    {3, 2}, {2, 3}, {0, 1}, {-2, 3}, {-3, 2}, {-1, 0},
+};
+
+// The title bar close icon: the × a tab's close button draws, at its size, in the middle of the icon, drawn in device
+// pixels, so it's sharp at any display scale. It's fainter when not hovered, as a tab's is.
+struct CloseIconEngine : QIconEngine {
+    QColor color;
+
+    void paint(QPainter *painter, const QRect &rect, QIcon::Mode mode, QIcon::State) override
+    {
+        QColor tint = color;
+        tint.setAlpha(mode == QIcon::Disabled ? 80 : mode == QIcon::Active ? 230 : 170);
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(tint);
+        painter->translate(QRectF(rect).center());
+        painter->drawPolygon(CLOSE_CROSS, 12);
+        painter->restore();
+    }
+
+    // Pixmaps start transparent, at the display's scale, which Qt's own don't.
+    QPixmap scaledPixmap(const QSize &size, QIcon::Mode mode, QIcon::State state, qreal scale) override
+    {
+        QPixmap pixmap(QSize(qRound(size.width() * scale), qRound(size.height() * scale)));
+        pixmap.fill(Qt::transparent);
+        pixmap.setDevicePixelRatio(scale);
+        QPainter painter(&pixmap);
+        paint(&painter, QRect(QPoint(0, 0), size), mode, state);
+        return pixmap;
+    }
+
+    QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override
+    {
+        return scaledPixmap(size, mode, state, 1);
+    }
+
+    QIconEngine *clone() const override
+    {
+        CloseIconEngine *engine = new CloseIconEngine;
+        engine->color = color;
+        return engine;
+    }
+};
+
+struct ApplicationStyle : QProxyStyle {
+    ApplicationStyle() : QProxyStyle(QStringLiteral("Fusion")) {}
+
+    // A combo box's list opens below the box, or above it without room, rather than over it with the current item
+    // on the box, so the arrow keys go down the list from the box. A tree's selected row is highlighted across,
+    // indentation and arrow too.
+    int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget, QStyleHintReturn *returned) const override
+    {
+        if (hint == SH_ComboBox_Popup)
+            return 0;
+        if (hint == SH_ItemView_ShowDecorationSelected)
+            return 1;
+        return QProxyStyle::styleHint(hint, option, widget, returned);
+    }
+
+    // A tab is a faint tint over the window's color, stronger when hovered and stronger still when current, with
+    // hairline edges and the highlight color along the bottom of the current one.
+    void drawControl(ControlElement element, const QStyleOption *option, QPainter *painter, const QWidget *widget) const override
+    {
+        if (element != CE_TabBarTabShape || !document_tab_bar(widget)) {
+            QProxyStyle::drawControl(element, option, painter, widget);
+            return;
+        }
+
+        QRect tab = option->rect;
+        bool selected = option->state.testFlag(State_Selected);
+        bool hovered = option->state.testFlag(State_MouseOver);
+        QColor tint = option->palette.color(QPalette::WindowText);
+        painter->fillRect(tab, option->palette.brush(QPalette::Window));
+        tint.setAlpha(selected ? 20 : hovered ? 15 : 7);
+        painter->fillRect(tab, tint);
+        tint.setAlpha(13);
+        painter->fillRect(QRect(tab.left(), tab.top(), tab.width(), 1), tint);
+        tint.setAlpha(22);
+        painter->fillRect(QRect(tab.right(), tab.top(), 1, tab.height()), tint);
+        painter->fillRect(QRect(tab.left(), tab.bottom(), tab.width(), 1), tint);
+        if (selected)
+            painter->fillRect(QRect(tab.left(), tab.bottom() - 1, tab.width() - 1, 2), option->palette.brush(QPalette::Highlight));
+    }
+
+    void drawPrimitive(PrimitiveElement element, const QStyleOption *option, QPainter *painter, const QWidget *widget) const override
+    {
+        // A tree's selected row is highlighted across already, and Fusion's focus rectangle around its item would
+        // draw a darker line where the item starts.
+        if (element == PE_FrameFocusRect && qobject_cast<const QTreeView *>(widget))
+            return;
+
+        const QTabBar *bar = nullptr;
+        if (element == PE_FrameTabBarBase || element == PE_IndicatorTabClose)
+            bar = document_tab_bar(widget);
+
+        // Hairlines along the top of the bar and under its tabs.
+        if (bar && element == PE_FrameTabBarBase) {
+            QColor tint = option->palette.color(QPalette::WindowText);
+            tint.setAlpha(13);
+            painter->fillRect(QRect(0, 0, bar->width(), 1), tint);
+            tint.setAlpha(22);
+            painter->fillRect(QRect(option->rect.left(), option->rect.bottom(), option->rect.width(), 1), tint);
+            return;
+        }
+
+        // The close button: an × on a rounded square while hovered or pressed.
+        if (bar && element == PE_IndicatorTabClose) {
+            QRectF bounds(option->rect);
+            bool hovered = option->state.testAnyFlags(State_MouseOver | State_Sunken);
+            QColor tint = option->palette.color(QPalette::WindowText);
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing);
+            painter->setPen(Qt::NoPen);
+            if (hovered) {
+                tint.setAlpha(option->state.testFlag(State_Sunken) ? 50 : 29);
+                painter->setBrush(tint);
+                painter->drawRoundedRect(bounds.adjusted(1, 1, -1, -1), 2, 2);
+            }
+
+            // The center can lie between device pixels, even at 100% scaling.
+            tint.setAlpha(hovered || option->state.testFlag(State_Selected) ? 205 : 132);
+            painter->translate(bounds.center());
+            painter->setBrush(tint);
+            painter->drawPolygon(CLOSE_CROSS, 12);
+            painter->restore();
+            return;
+        }
+
+        QProxyStyle::drawPrimitive(element, option, painter, widget);
+    }
+
+    // Title bars, the output pane's and the find bar's close button, close with the tabs' ×.
+    QIcon standardIcon(StandardPixmap icon, const QStyleOption *option, const QWidget *widget) const override
+    {
+        if (icon != SP_TitleBarCloseButton && icon != SP_DockWidgetCloseButton)
+            return QProxyStyle::standardIcon(icon, option, widget);
+
+        CloseIconEngine *engine = new CloseIconEngine;
+        engine->color = (option ? option->palette : QApplication::palette()).color(QPalette::WindowText);
+        return QIcon(engine);
+    }
+
+    QRect subElementRect(SubElement element, const QStyleOption *option, const QWidget *widget) const override
+    {
+        QRect rect = QProxyStyle::subElementRect(element, option, widget);
+        if (element == SE_TabBarTabRightButton && rect.isValid() && document_tab_bar(widget))
+            rect.translate(option->direction == Qt::RightToLeft ? -2 : 2, 0);
+        return rect;
+    }
+
+    // Fusion insets tab labels and buttons by half of these spaces. A dock's title bar button, the output pane's
+    // close button, is its 10 px framed icon and 4 px around it: 18 px square, as a tab's is.
+    int pixelMetric(PixelMetric metric, const QStyleOption *option, const QWidget *widget) const override
+    {
+        if (metric == PM_DockWidgetTitleBarButtonMargin)
+            return 4;
+
+        int size = 0;
+        switch (metric) {
+            case PM_TabBarTabHSpace: size = 14; break;
+            case PM_TabBarTabVSpace: size = 8; break;
+            case PM_TabBarBaseOverlap: size = 1; break;
+            case PM_TabCloseIndicatorWidth: size = 18; break;
+            case PM_TabCloseIndicatorHeight: size = 18; break;
+            default: break;
+        }
+        if (size && document_tab_bar(widget))
+            return size;
+
+        return QProxyStyle::pixelMetric(metric, option, widget);
+    }
+};
+
+// Fusion's dark colors, or a dark palette of our own where the platform can't give them.
+static void use_dark_widgets(QApplication &application)
+{
+    application.setStyle(new ApplicationStyle);
+    application.styleHints()->setColorScheme(Qt::ColorScheme::Dark);
+    if (application.palette().color(QPalette::Window).lightness() >= 128) {
+        QPalette palette(QColor(53, 53, 53), QColor(35, 35, 35));
+        palette.setColor(QPalette::Base, QColor(27, 27, 27));
+        palette.setColor(QPalette::AlternateBase, QColor(41, 41, 41));
+        palette.setColor(QPalette::Highlight, QColor(48, 98, 155));
+        palette.setColor(QPalette::HighlightedText, Qt::white);
+        application.setPalette(palette);
+    }
+
+    // Windows' dark theme gives check boxes and radio buttons a palette made for its own style, whose base is the
+    // accent color, and Fusion fills every box with the base, checked or not. They take the application's palette.
+    application.setPalette(application.palette(), "QCheckBox");
+    application.setPalette(application.palette(), "QRadioButton");
+}
+
+//
+// The window's data.
+//
+
+static const char SAMPLE_MAIN[] = R"rs(// Edit this file, or open one of your own with Ctrl+O.
+mod sample;
+
+use sample::Entry;
+
+fn summarize(entries: &[Entry]) -> (usize, u32) {
+    let active = entries.iter().filter(|entry| entry.enabled);
+    active.fold((0, 0), |(count, total), entry| {
+        (count + 1, total + entry.score)
+    })
+}
+
+fn main() {
+    let entries = [
+        Entry::new("café", 21, true),
+        Entry::new("naïve", 34, false),
+        Entry::new("日本語 🍦", 55, true),
+    ];
+
+    for entry in &entries {
+        println!("{:>4}  {}", entry.score, entry.name);
+    }
+
+    let (count, total) = summarize(&entries);
+    println!("{count} active entries, {total} points");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_only_enabled_entries() {
+        let entries = [Entry::new("first", 8, true), Entry::new("second", 13, false)];
+        assert_eq!(summarize(&entries), (1, 8));
+    }
+}
+)rs";
+
+static const char SAMPLE_MODULE[] = R"rs(#[derive(Debug)]
+pub struct Entry {
+    pub name: &'static str,
+    pub score: u32,
+    pub enabled: bool,
+}
+
+impl Entry {
+    pub const fn new(name: &'static str, score: u32, enabled: bool) -> Self {
+        Self { name, score, enabled }
+    }
+}
+)rs";
+
+static const char UTF8_BOM[] = "\xef\xbb\xbf";
+static const int THEME_COUNT = int(sizeof themes / sizeof themes[0]);
+static const int MINIMUM_FONT_SIZE = 9, MAXIMUM_FONT_SIZE = 36;    // in pixels
+static const int MINIMUM_LINE_HEIGHT = 100, MAXIMUM_LINE_HEIGHT = 200;    // in percent of the font's line spacing
+
+// The text appearance panel's sliders, in percent, and the settings that keep them.
+struct AppearanceControl {
+    const char *label;
+    int TextAppearance::*value;
+    int minimum, maximum;
+};
+
+static const int APPEARANCE_CONTROL_COUNT = 4;
+static const AppearanceControl APPEARANCE_CONTROLS[APPEARANCE_CONTROL_COUNT] = {
+    {"Stroke weight", &TextAppearance::stroke, 0, 100},
+    {"Saturation", &TextAppearance::saturation, 0, 160},
+    {"Brightness", &TextAppearance::brightness, 65, 135},
+    {"Contrast", &TextAppearance::contrast, 65, 135},
+};
+
+// What the menu items do. Each item carries its command as its data.
+enum Command {
+    COMMAND_NONE,
+    COMMAND_NEW_TAB, COMMAND_NEW_WINDOW, COMMAND_OPEN, COMMAND_SAVE, COMMAND_SAVE_AS, COMMAND_CLOSE_TAB, COMMAND_RUN, COMMAND_SETTINGS,
+    COMMAND_EXIT,
+    COMMAND_UNDO, COMMAND_REDO, COMMAND_CUT, COMMAND_COPY, COMMAND_PASTE, COMMAND_SELECT_ALL, COMMAND_TOGGLE_COMMENT,
+    COMMAND_SHOW_COMPLETIONS, COMMAND_FIND, COMMAND_FIND_NEXT, COMMAND_FIND_PREVIOUS, COMMAND_REPLACE, COMMAND_REPLACE_MATCH,
+    COMMAND_REPLACE_ALL, COMMAND_CLOSE_FIND,
+    COMMAND_CURSOR_ABOVE, COMMAND_CURSOR_BELOW, COMMAND_CURSORS_TO_LINE_ENDS, COMMAND_NEXT_OCCURRENCE, COMMAND_ALL_OCCURRENCES,
+    COMMAND_UNDO_CURSORS,
+    COMMAND_ZOOM_IN, COMMAND_ZOOM_OUT, COMMAND_RESET_ZOOM, COMMAND_OUTPUT,
+    COMMAND_LINE_NUMBERS, COMMAND_VIM_MODE,
+};
+
+// The settings every window shows, and the file that keeps them. current_theme is the theme the settings name. A
+// window's hidden tabs take the settings up when they're next shown.
+static EditorSettings editor_settings;
+static const Theme *current_theme;
+static fs::path settings_path;
+
+struct EditorWindow : QMainWindow {
+    QTabWidget *tabs = nullptr;
+    QLabel *position_label = nullptr;
+    QComboBox *language_picker = nullptr;
+    QLabel *encoding_label = nullptr;
+    QLabel *memory_label = nullptr;          // with SHOWS_MEMORY only
+    int memory_timer = 0;
+    QAction *line_numbers_action = nullptr;
+    QAction *vim_mode_action = nullptr;
+
+    // The find bar, made the first time it opens, and the search it runs on the current tab. The match count is kept
+    // with the tab and text version it was made for, so moving the caret doesn't count again.
+    QFrame *find_bar = nullptr;
+    QToolButton *replace_toggle = nullptr;
+    QLineEdit *find_field = nullptr;
+    QLineEdit *replace_field = nullptr;
+    QWidget *replace_buttons = nullptr;
+    QToolButton *match_case_button = nullptr;
+    QToolButton *whole_word_button = nullptr;
+    QToolButton *regular_expression_button = nullptr;
+    QLabel *find_count_label = nullptr;
+    QRegularExpression find_expression;
+    TextView *counted_view = nullptr;
+    uint32_t counted_version = 0;
+    uint32_t counted_matches = 0;
+
+    int wheel_zoom = 0;                      // how far the wheel turned toward the next zoom step, in eighths of a degree
+    bool close_approved = false;             // Exit asked about every changed tab already
+    QStringList dropped_paths;               // files dropped on the window, which open once the drop is done
+
+    // The run pane, made for the first run, and the tab that run came from until the tab closes.
+    RunPane *run_pane = nullptr;
+    TextView *run_view = nullptr;
+    QString run_path;
+
+    void closeEvent(QCloseEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dragMoveEvent(QDragMoveEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
+    bool eventFilter(QObject *object, QEvent *event) override;
+    void timerEvent(QTimerEvent *event) override;
+
+    // What the window's widgets tell it.
+    void command_chosen(QAction *action);
+    void tab_changed();
+    void tab_close_requested(int index);
+    void language_chosen(int row);
+    void open_dropped_files();
+    void run_vim_action();
+    void find_query_changed();
+    void replace_toggled();
+};
+
+//
+// Tabs and the status bar.
+//
+
+static std::string_view byte_view(const QByteArray &bytes)
+{
+    return std::string_view(bytes.constData(), size_t(bytes.size()));
+}
+
+static fs::path fs_path(const QString &path)
+{
+    return fs::path(std::u16string_view(reinterpret_cast<const char16_t *>(path.utf16()), size_t(path.size())));
+}
+
+static TextView *active_view(const EditorWindow &window)
+{
+    return static_cast<TextView *>(window.tabs->currentWidget());
+}
+
+static QString tab_label(const TextView &view)
+{
+    QString label = view.name;
+    label.replace(u'&', QStringLiteral("&&"));
+    if (view.file_missing)
+        label += QStringLiteral(" (deleted)");
+    return view.text.modified ? QStringLiteral("* ") + label : label;
+}
+
+// The path the tab's file was opened or saved at, which runs use, or nothing for text that was never saved.
+static QString saved_path(const TextView &view)
+{
+    return view.file_path.isEmpty() ? QString() : QString::fromUtf8(view.language_path);
+}
+
+// The text as it's saved: UTF-8, with the file's own line endings.
+static QByteArray source_bytes(const TextView &view)
+{
+    QString text = qstring_of(std::u16string_view(view.text.units.data(), view.text.units.size()));
+    if (view.file_format.newline == LineEnding::CRLF)
+        text.replace(u'\n', QStringLiteral("\r\n"));
+    else if (view.file_format.newline == LineEnding::CR)
+        text.replace(u'\n', u'\r');
+    return text.toUtf8();
+}
+
+// The caret's line and column, which change with every move of the caret.
+static void update_position(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    if (!view) {
+        window.position_label->clear();
+        return;
+    }
+
+    uint32_t line = caret_line(*view);
+    QString position = QStringLiteral("Ln %1, Col %2").arg(line + 1).arg(view->caret - line_start(*view, line) + 1);
+    if (!view->cursors.empty())
+        position += QStringLiteral("  ·  %1 cursors").arg(view->cursors.size());
+    if (view->vim_on)
+        position += QStringLiteral("  ·  ") + qstring_of(Vim::Status(view->vim));
+    window.position_label->setText(position);
+}
+
+// The caret's place, and the encoding and font size, which change only with the tab and the zoom.
+static void update_status(EditorWindow &window)
+{
+    update_position(window);
+    window.encoding_label->setText(active_view(window) ? QStringLiteral("UTF-8  ·  %1 px").arg(editor_settings.font_size) : QString());
+}
+
+// The picker shows the tab's language mode. While the tab detects its language, the first row, Auto Detect, names the
+// language detected.
+static void update_language_picker(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    QString automatic = QStringLiteral("Auto Detect");
+    if (view && view->mode == Language::Count)
+        automatic = QStringLiteral("%1 (Auto)").arg(QString::fromUtf8(language_info(view->text.language).name));
+
+    window.language_picker->setEnabled(view != nullptr);
+    window.language_picker->setItemText(0, automatic);
+    window.language_picker->setCurrentIndex(view ? window.language_picker->findData(int(view->mode)) : -1);
+}
+
+//
+// The find bar, under the tabs. It searches the current tab, which highlights the matches it shows.
+//
+
+// Counting stops past this many matches, and the bar shows "999+", which keeps the count short and cheap.
+static const uint32_t MAX_COUNTED_MATCHES = 999;
+
+// Whether the bar has a search to run: it shows, and its query isn't empty and compiles.
+static bool has_find_search(const EditorWindow &window)
+{
+    return window.find_bar && window.find_bar->isVisible() && !window.find_field->text().isEmpty() && window.find_expression.isValid();
+}
+
+// "3 of 120" when the selection is a match, or else how many there are.
+static void update_find_count(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    QLabel *label = window.find_count_label;
+    label->setToolTip(QString());
+    if (!view || window.find_field->text().isEmpty()) {
+        label->setText(QStringLiteral("No results"));
+        return;
+    }
+    if (!window.find_expression.isValid()) {
+        label->setText(QStringLiteral("Invalid expression"));
+        label->setToolTip(window.find_expression.errorString());
+        return;
+    }
+
+    // With nothing selected the count can't change until the text does, so moving the caret doesn't count again.
+    uint32_t selected_number = 0;
+    bool is_counted = window.counted_view == view && window.counted_version == view->text_version;
+    if (view->caret != view->anchor || !is_counted) {
+        window.counted_matches = count_matches(*view, window.find_expression, MAX_COUNTED_MATCHES + 1, selected_number);
+        window.counted_view = view;
+        window.counted_version = view->text_version;
+    }
+
+    QString count = window.counted_matches > MAX_COUNTED_MATCHES ? QStringLiteral("%1+").arg(MAX_COUNTED_MATCHES) : QString::number(window.counted_matches);
+    if (!window.counted_matches)
+        label->setText(QStringLiteral("No results"));
+    else if (selected_number)
+        label->setText(QStringLiteral("%1 of %2").arg(selected_number).arg(count));
+    else
+        label->setText(window.counted_matches == 1 ? QStringLiteral("1 result") : QStringLiteral("%1 results").arg(count));
+}
+
+// The current tab highlights the bar's matches while it has a search, and the count follows.
+static void show_find_matches(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    if (!view)
+        return;
+
+    view->find_expression = has_find_search(window) ? &window.find_expression : nullptr;
+    view->viewport()->update();
+    update_find_count(window);
+}
+
+// A button on the bar that runs a command through command_chosen, as a menu item does.
+static QToolButton *make_find_button(EditorWindow &window, const char *text, Command command, const char *tip)
+{
+    QToolButton *button = new QToolButton(window.find_bar);
+    QAction *action = new QAction(QString::fromUtf8(text), button);
+    action->setData(int(command));
+    action->setToolTip(QString::fromUtf8(tip));
+    button->setDefaultAction(action);
+    QObject::connect(button, &QToolButton::triggered, &window, &EditorWindow::command_chosen);
+    return button;
+}
+
+// An option of the bar: a button that stays down, and searches again when it changes.
+static QToolButton *make_find_option(EditorWindow &window, const char *text, const char *tip)
+{
+    QToolButton *button = new QToolButton(window.find_bar);
+    button->setText(QString::fromUtf8(text));
+    button->setToolTip(QString::fromUtf8(tip));
+    button->setCheckable(true);
+    button->setAutoRaise(true);
+    QObject::connect(button, &QToolButton::toggled, &window, &EditorWindow::find_query_changed);
+    return button;
+}
+
+// The bar sits at the top right of the editor, left of where its scroll bar goes, so it stays put whether the tab has
+// one or not.
+// How far down the find bar reaches over the view's text, in pixels from the text's top, or 0 when it's hidden.
+static int find_bar_cover(const EditorWindow &window, const TextView &view)
+{
+    if (!window.find_bar || !window.find_bar->isVisible())
+        return 0;
+    return window.find_bar->geometry().bottom() + 1 - view.viewport()->mapTo(window.tabs, QPoint(0, 0)).y();
+}
+
+static void place_find_bar(EditorWindow &window)
+{
+    QWidget *page = window.tabs->currentWidget();
+    QRect area = page ? QRect(page->mapTo(window.tabs, QPoint(0, 0)), page->size()) : window.tabs->rect();
+    int scroll_bar_width = window.style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+    window.find_bar->adjustSize();
+    window.find_bar->move(area.right() + 1 - scroll_bar_width - window.find_bar->width(), area.top());
+    window.find_bar->raise();
+}
+
+// A framed box over the editor. Left, an arrow that shows the replace row. Row one: the query, the options, the
+// count, previous, next and close. Row two: the replacement, Replace and Replace All.
+static void make_find_bar(EditorWindow &window)
+{
+    window.find_bar = new QFrame(window.tabs);
+    window.find_bar->setFrameShape(QFrame::StyledPanel);
+    window.find_bar->setAutoFillBackground(true);
+    window.tabs->installEventFilter(&window);
+
+    QGridLayout *grid = new QGridLayout(window.find_bar);
+    grid->setContentsMargins(4, 4, 4, 4);
+    grid->setHorizontalSpacing(2);
+    grid->setVerticalSpacing(4);
+
+    window.replace_toggle = new QToolButton(window.find_bar);
+    window.replace_toggle->setArrowType(Qt::RightArrow);
+    window.replace_toggle->setToolTip(QStringLiteral("Toggle Replace"));
+    window.replace_toggle->setCheckable(true);
+    window.replace_toggle->setAutoRaise(true);
+    window.replace_toggle->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    QObject::connect(window.replace_toggle, &QToolButton::toggled, &window, &EditorWindow::replace_toggled);
+    grid->addWidget(window.replace_toggle, 0, 0, 2, 1);
+
+    window.find_field = new QLineEdit(window.find_bar);
+    window.find_field->setPlaceholderText(QStringLiteral("Find"));
+    window.find_field->setMinimumWidth(window.find_field->fontMetrics().averageCharWidth() * 28);
+    window.find_field->installEventFilter(&window);
+    QObject::connect(window.find_field, &QLineEdit::textChanged, &window, &EditorWindow::find_query_changed);
+    grid->addWidget(window.find_field, 0, 1);
+
+    window.match_case_button = make_find_option(window, "Aa", "Match Case");
+    window.whole_word_button = make_find_option(window, "ab", "Whole Words");
+    window.regular_expression_button = make_find_option(window, ".*", "Regular Expression");
+    QFont underlined = window.whole_word_button->font();
+    underlined.setUnderline(true);
+    window.whole_word_button->setFont(underlined);
+    grid->addWidget(window.match_case_button, 0, 2);
+    grid->addWidget(window.whole_word_button, 0, 3);
+    grid->addWidget(window.regular_expression_button, 0, 4);
+
+    // The count keeps one width, so the buttons after it don't move as it changes.
+    window.find_count_label = new QLabel(window.find_bar);
+    window.find_count_label->setMinimumWidth(window.find_count_label->fontMetrics().horizontalAdvance(QStringLiteral("999 of 999+")));
+    window.find_count_label->setAlignment(Qt::AlignCenter);
+    grid->addWidget(window.find_count_label, 0, 5);
+
+    QToolButton *previous = make_find_button(window, "Previous Match", COMMAND_FIND_PREVIOUS, "Previous Match");
+    QToolButton *next = make_find_button(window, "Next Match", COMMAND_FIND_NEXT, "Next Match");
+    QToolButton *close = make_find_button(window, "Close", COMMAND_CLOSE_FIND, "Close");
+    previous->setArrowType(Qt::UpArrow);
+    next->setArrowType(Qt::DownArrow);
+    close->defaultAction()->setIcon(window.style()->standardIcon(QStyle::SP_TitleBarCloseButton));
+    previous->setAutoRaise(true);
+    next->setAutoRaise(true);
+    close->setAutoRaise(true);
+    grid->addWidget(previous, 0, 6);
+    grid->addWidget(next, 0, 7);
+    grid->addWidget(close, 0, 8);
+
+    window.replace_field = new QLineEdit(window.find_bar);
+    window.replace_field->setPlaceholderText(QStringLiteral("Replace"));
+    window.replace_field->installEventFilter(&window);
+    window.replace_field->hide();
+    grid->addWidget(window.replace_field, 1, 1);
+
+    window.replace_buttons = new QWidget(window.find_bar);
+    QHBoxLayout *row = new QHBoxLayout(window.replace_buttons);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(4);
+    // The two buttons fill the width of the options, count and arrows above them.
+    QToolButton *replace = make_find_button(window, "Replace", COMMAND_REPLACE_MATCH, "Replace this match and find the next");
+    QToolButton *replace_all = make_find_button(window, "Replace All", COMMAND_REPLACE_ALL, "Replace every match");
+    replace->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    replace_all->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    row->addWidget(replace);
+    row->addWidget(replace_all);
+    window.replace_buttons->hide();
+    grid->addWidget(window.replace_buttons, 1, 2, 1, 7);
+}
+
+// Opens the bar, with the replace row or without, on the selection when it's within one line.
+static void show_find_bar(EditorWindow &window, bool with_replace)
+{
+    if (!window.find_bar)
+        make_find_bar(window);
+    window.replace_toggle->setChecked(with_replace);
+    window.find_bar->show();
+    place_find_bar(window);
+
+    // An expression search looks for the selected text as it is, so it's escaped.
+    TextView *view = active_view(window);
+    if (view && view->caret != view->anchor) {
+        uint32_t start = selection_start(*view);
+        std::u16string_view selected(view->text.units.data() + start, selection_end(*view) - start);
+        QString query = qstring_of(selected);
+        if (window.regular_expression_button->isChecked())
+            query = QRegularExpression::escape(query);
+        if (selected.find(u'\n') == std::u16string_view::npos)
+            window.find_field->setText(query);
+    }
+
+    show_find_matches(window);
+    window.find_field->selectAll();
+    window.find_field->setFocus();
+}
+
+static void hide_find_bar(EditorWindow &window)
+{
+    window.find_bar->hide();
+    show_find_matches(window);
+    if (active_view(window))
+        active_view(window)->setFocus();
+}
+
+// Find Next and Find Previous. Before there is a query they open the bar.
+static void find_match(EditorWindow &window, bool backwards)
+{
+    TextView *view = active_view(window);
+    if (!view)
+        return;
+    if (!window.find_bar || window.find_field->text().isEmpty()) {
+        show_find_bar(window, false);
+        return;
+    }
+
+    if (window.find_expression.isValid())
+        select_match(*view, window.find_expression, backwards ? selection_start(*view) : selection_end(*view), backwards,
+                     find_bar_cover(window, *view));
+}
+
+// Replace: the selection when it's a match, then the next match.
+static void replace_match(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    if (!view || !has_find_search(window))
+        return;
+
+    replace_selected_match(*view, window.find_expression, view_of(window.replace_field->text()), window.regular_expression_button->isChecked());
+    select_match(*view, window.find_expression, selection_end(*view), false, find_bar_cover(window, *view));
+}
+
+// A view takes up the settings as they are now: a tab as it's shown, and the settings window's preview.
+static void show_settings_in_view(TextView &view)
+{
+    apply_appearance(view, *current_theme, editor_settings.text_appearance);
+    apply_font(view, QString::fromStdString(editor_settings.font_name), editor_settings.font_size, editor_settings.line_height);
+    set_line_numbers_shown(view, editor_settings.show_line_numbers);
+    apply_vim_settings(view, editor_settings.vim);
+    set_vim_mode(view, editor_settings.vim_mode);
+}
+
+// The window shows the current tab in its title, the language picker, and the status bar. The tab takes up the
+// settings, which may have changed while it was hidden, and the find bar's search.
+static void show_active_tab(EditorWindow &window)
+{
+    TextView *view = active_view(window);
+    if (view)
+        show_settings_in_view(*view);
+    if (window.find_bar) {
+        window.counted_view = nullptr;
+        show_find_matches(window);
+        place_find_bar(window);
+    }
+    window.line_numbers_action->setChecked(editor_settings.show_line_numbers);
+    window.vim_mode_action->setChecked(editor_settings.vim_mode);
+    window.setWindowTitle(view ? view->name + QStringLiteral(" — Retina Code") : QStringLiteral("Retina Code"));
+    update_language_picker(window);
+    update_status(window);
+}
+
+// What a tab's view reports: the status bar follows the caret, the tab's label shows whether the text is saved, and
+// the language picker shows the language detected.
+static void view_changed(void *context, TextView &view, uint32_t changes)
+{
+    EditorWindow &window = *static_cast<EditorWindow *>(context);
+    if (changes & VIEW_CARET_MOVED)
+        update_position(window);
+    if ((changes & VIEW_CARET_MOVED) && &view == active_view(window) && window.find_bar && window.find_bar->isVisible())
+        update_find_count(window);
+    if (changes & VIEW_MODIFIED_CHANGED)
+        window.tabs->setTabText(window.tabs->indexOf(&view), tab_label(view));
+    if ((changes & VIEW_LANGUAGE_CHANGED) && &view == active_view(window))
+        update_language_picker(window);
+    if (changes & VIEW_VIM_ACTION)
+        QTimer::singleShot(0, &window, &EditorWindow::run_vim_action);
+}
+
+static TextView *add_tab(EditorWindow &window, const QString &name, const QString &text, const QString &source_path,
+                         const QString &file_path)
+{
+    TextView *view = new TextView(name, text, source_path, *current_theme, editor_settings.font_size, editor_settings.text_appearance);
+    view->file_path = file_path;
+    view->notify = view_changed;
+    view->notify_context = &window;
+    view->viewport()->installEventFilter(&window);
+    int index = window.tabs->addTab(view, tab_label(*view));
+    window.tabs->setTabToolTip(index, source_path.isEmpty() ? name : QDir::toNativeSeparators(source_path));
+    return view;
+}
+
+// Shows a tab and gives it focus. The tab can be in another window, which then comes to the front.
+static void select_tab(EditorWindow &window, TextView *view)
+{
+    EditorWindow *owner = static_cast<EditorWindow *>(view->window());
+    owner->tabs->setCurrentWidget(view);
+    if (owner != &window) {
+        owner->raise();
+        owner->activateWindow();
+    }
+    view->setFocus();
+}
+
+// Whether a tab in any window has this name.
+static bool is_tab_name_taken(const QString &name)
+{
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
+        if (!window)
+            continue;
+
+        for (int index = 0; index < window->tabs->count(); ++index) {
+            if (static_cast<TextView *>(window->tabs->widget(index))->name == name)
+                return true;
+        }
+    }
+
+    return false;
+}
+
+// An empty tab named Untitled, or Untitled 2 and on when a tab in any window, restored ones too, has that name.
+static void new_tab(EditorWindow &window)
+{
+    QString name = QStringLiteral("Untitled");
+    for (int number = 2; is_tab_name_taken(name); number += 1)
+        name = QStringLiteral("Untitled %1").arg(number);
+    select_tab(window, add_tab(window, name, QString(), QString(), QString()));
+}
+
+// What a window shows when it opens with no files named.
+static void load_samples(EditorWindow &window)
+{
+    TextView *first = add_tab(window, QStringLiteral("main.rs"), QString::fromUtf8(SAMPLE_MAIN), QString(), QString());
+    add_tab(window, QStringLiteral("sample.rs"), QString::fromUtf8(SAMPLE_MODULE), QString(), QString());
+    select_tab(window, first);
+}
+
+// Every window shows the settings as they are now.
+static void show_settings_in_every_window()
+{
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
+        if (window)
+            show_active_tab(*window);
+    }
+}
+
+static void save_settings()
+{
+    editor_settings.theme_name = current_theme->name;
+    write_settings(settings_path, editor_settings);
+}
+
+static void zoom(int size)
+{
+    size = std::clamp(size, MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
+    if (size == editor_settings.font_size)
+        return;
+
+    editor_settings.font_size = size;
+    show_settings_in_every_window();
+    save_settings();
+}
+
+// A warning in plain text, so file names show as they are.
+static void show_warning(EditorWindow &window, const QString &title, const QString &text, const QString &details)
+{
+    QMessageBox message(QMessageBox::Warning, title, text, QMessageBox::Ok, &window);
+    message.setTextFormat(Qt::PlainText);
+    message.setDetailedText(details);
+    message.exec();
+}
+
+//
+// Files.
+//
+
+// A file's path with links resolved, so a file has one tab however it's reached.
+static QString resolved_path(const QFileInfo &info)
+{
+    QString canonical = info.canonicalFilePath();
+    return canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+}
+
+// The tab that has a file, in this window or another, since two tabs on one file would save over each other. Qt can
+// keep the caller's spelling of a path on a volume that ignores case, so paths that differ only in case are the same
+// file when the file system says so.
+static TextView *tab_for_path(EditorWindow &window, const QString &path)
+{
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *each = dynamic_cast<EditorWindow *>(widget);
+        if (!each || (each != &window && !each->isVisible()))
+            continue;
+
+        for (int index = 0; index < each->tabs->count(); ++index) {
+            TextView *view = static_cast<TextView *>(each->tabs->widget(index));
+            if (view->file_path == path)
+                return view;
+
+            if (view->file_path.compare(path, Qt::CaseInsensitive) == 0) {
+                std::error_code failure;
+                if (std::filesystem::equivalent(QFileInfo(path).filesystemAbsoluteFilePath(),
+                                                QFileInfo(view->file_path).filesystemAbsoluteFilePath(), failure))
+                    return view;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+static bool read_entire_file(const QString &path, QByteArray &bytes, QString &error)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        error = file.errorString();
+        return false;
+    }
+    bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError) {
+        error = file.errorString();
+        return false;
+    }
+
+    return true;
+}
+
+// A UTF-8 file never has more UTF-16 units than bytes, so it decodes straight into the text. False for bytes that
+// aren't UTF-8 text.
+static bool decode_text(const QByteArray &bytes, QString &text, FileFormat &format)
+{
+    text.resize(bytes.size());
+    size_t unit_count;
+    if (!decode_text_file(byte_view(bytes), reinterpret_cast<char16_t *>(text.data()), unit_count, format))
+        return false;
+
+    text.truncate(qsizetype(unit_count));
+    return true;
+}
+
+// Opens a file in a new tab, or finds the tab that has it. The error says why a file can't open: it's missing,
+// unreadable, or not UTF-8 text.
+static TextView *open_file(EditorWindow &window, const QString &path, QString &error)
+{
+    QFileInfo info(path);
+    if (!info.isFile()) {
+        error = QStringLiteral("Choose an existing file.");
+        return nullptr;
+    }
+
+    QString source = info.absoluteFilePath();
+    QString file_path = resolved_path(info);
+    TextView *open = tab_for_path(window, file_path);
+    if (open)
+        return open;
+
+    // The stamp comes first, so a write that lands during the read shows as a change at the next check.
+    FileStamp stamp = read_file_stamp(fs_path(file_path));
+    QByteArray bytes;
+    if (!read_entire_file(source, bytes, error))
+        return nullptr;
+    QString text;
+    FileFormat format;
+    if (!decode_text(bytes, text, format)) {
+        error = QStringLiteral("Choose a UTF-8 text file.");
+        return nullptr;
+    }
+
+    TextView *view = add_tab(window, info.fileName(), text, source, file_path);
+    view->file_format = format;
+    view->file_stamp = stamp;
+    return view;
+}
+
+// Opens files in tabs and selects the first. One message lists the files that couldn't open.
+static void open_files(EditorWindow &window, const QStringList &paths)
+{
+    TextView *first = nullptr;
+    QStringList errors;
+    for (const QString &path : paths) {
+        QString error;
+        TextView *view = open_file(window, path, error);
+        if (!view)
+            errors.append(QStringLiteral("%1 — %2").arg(QDir::toNativeSeparators(path), error));
+        else if (!first)
+            first = view;
+    }
+
+    if (first)
+        select_tab(window, first);
+    if (errors.size() == 1)
+        show_warning(window, QStringLiteral("Open Files"), errors[0], QString());
+    if (errors.size() > 1)
+        show_warning(window, QStringLiteral("Open Files"), QStringLiteral("Could not open %1 files.").arg(errors.size()), errors.join(u'\n'));
+}
+
+// Writes the tab's text to the file in one step, so a save that fails leaves the file as it was.
+static QString write_file(const TextView &view, const QString &path)
+{
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+        return file.errorString();
+    if (view.file_format.bom && file.write(UTF8_BOM, 3) != 3)
+        return file.errorString();
+
+    QByteArray bytes = source_bytes(view);
+    if (file.write(bytes) != bytes.size() || !file.commit())
+        return file.errorString();
+    return QString();
+}
+
+// Makes the tab's text its file's again, after the file changed on disk. stamp is the file's, read before the file is.
+// A file that can't be read now, while something writes or locks it, is left for the next check; one that's no
+// longer text leaves the tab's text as it is, counted as modified, so Save asks before writing over it. Says whether
+// the text is the file's.
+static bool reload_tab(TextView &view, FileStamp stamp)
+{
+    QByteArray bytes;
+    QString error;
+    if (!read_entire_file(view.file_path, bytes, error))
+        return false;
+    QString text;
+    FileFormat format;
+    if (!decode_text(bytes, text, format)) {
+        mark_view_modified(view);
+        return false;
+    }
+    bytes.clear();
+
+    reload_view_text(view, view_of(text));
+    view.file_format = format;
+    view.file_stamp = stamp;
+    return true;
+}
+
+// Compares tabs' files with the versions their text came from: every tab, or the tab each window shows. Asking the
+// file system about a file can take tens of microseconds (57 us measured on Windows), so only the shown tabs are
+// checked every second, and every tab as the editor comes to the front and as it quits. A tab without unsaved changes
+// takes up a changed file, as Visual Studio Code does, unless text is being composed or a Vim change is open, which
+// the next check waits out. A tab with unsaved changes is left for Save to ask about. A missing file marks its tab
+// deleted, and the text counts as unsaved until the file comes back.
+static void check_files_on_disk(bool every_tab)
+{
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
+        if (!window || !window->isVisible())
+            continue;
+
+        int first = every_tab ? 0 : window->tabs->currentIndex();
+        int end = every_tab ? window->tabs->count() : first + 1;
+        for (int index = std::max(first, 0); index < end; ++index) {
+            TextView &view = *static_cast<TextView *>(window->tabs->widget(index));
+            if (view.file_path.isEmpty())
+                continue;
+
+            FileStamp stamp = read_file_stamp(fs_path(view.file_path));
+            bool is_missing = stamp.size < 0;
+            if (is_missing != view.file_missing) {
+                view.file_missing = is_missing;
+                window->tabs->setTabText(index, tab_label(view));
+            }
+
+            bool is_busy = view.preedit_position >= 0 || (view.vim_on && view.vim.change);
+            if (!is_missing && !view.text.modified && !is_busy && !is_same_file_stamp(stamp, view.file_stamp))
+                reload_tab(view, stamp);
+        }
+    }
+}
+
+// The file changed on disk since the tab's text last matched it, and the text has changes of its own. Overwrite
+// writes them over the file. Revert takes the file's version, with the changes one Undo away. Says whether to go on
+// saving.
+static bool confirm_overwrite_changed_file(EditorWindow &window, TextView &view, FileStamp stamp)
+{
+    QMessageBox message(QMessageBox::Warning, QStringLiteral("File Changed on Disk"),
+                        QStringLiteral("%1 changed on disk since it was opened or saved.").arg(view.name), QMessageBox::Cancel, &window);
+    message.setTextFormat(Qt::PlainText);
+    message.setInformativeText(QStringLiteral("Overwrite it with your changes, or revert to the file on disk? After a revert, Undo brings your changes back."));
+    QPushButton *overwrite = message.addButton(QStringLiteral("Overwrite"), QMessageBox::AcceptRole);
+    QPushButton *revert = message.addButton(QStringLiteral("Revert"), QMessageBox::DestructiveRole);
+    message.exec();
+
+    if (message.clickedButton() == revert && !reload_tab(view, stamp))
+        show_warning(window, QStringLiteral("Could Not Revert"), QStringLiteral("%1 can't be read as UTF-8 text right now.").arg(view.name), QString());
+    return message.clickedButton() == overwrite;
+}
+
+// Saves the tab to its file, or to a file the user picks for Save As or when it has none. A deleted file is written
+// again. Says whether it saved.
+static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
+{
+    if (!view)
+        return false;
+    choose_path = choose_path || view->file_path.isEmpty();
+    if (!choose_path && !view->text.modified && !view->file_missing)
+        return true;
+
+    if (!choose_path) {
+        FileStamp stamp = read_file_stamp(fs_path(view->file_path));
+        if (stamp.size >= 0 && !is_same_file_stamp(stamp, view->file_stamp) && !confirm_overwrite_changed_file(window, *view, stamp))
+            return false;
+    }
+
+    QString path = view->file_path;
+    if (choose_path) {
+        QString suggested = saved_path(*view);
+        if (suggested.isEmpty()) {
+            QString documents = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+            QDir folder(!documents.isEmpty() && QDir(documents).exists() ? documents : QDir::homePath());
+            suggested = folder.filePath(view->name);
+        }
+        path = QFileDialog::getSaveFileName(&window, QStringLiteral("Save As"), suggested);
+        if (path.isEmpty())
+            return false;
+    }
+
+    QFileInfo info(path);
+    QString destination = resolved_path(info);
+    TextView *other = choose_path ? tab_for_path(window, destination) : nullptr;
+    if (other && other != view) {
+        show_warning(window, QStringLiteral("Could Not Save"),
+                     QStringLiteral("%1 — This file is open in another tab.").arg(QDir::toNativeSeparators(path)), QString());
+        return false;
+    }
+
+    QString error = write_file(*view, destination);
+    if (!error.isEmpty()) {
+        show_warning(window, QStringLiteral("Could Not Save"), QStringLiteral("%1 — %2").arg(QDir::toNativeSeparators(path), error), QString());
+        return false;
+    }
+
+    // After Save As the tab takes the file's name and path, and detects its language again from the new name.
+    int tab = window.tabs->indexOf(view);
+    if (choose_path) {
+        info.refresh();
+        view->name = info.fileName();
+        view->file_path = resolved_path(info);
+        view->language_path = QDir::fromNativeSeparators(info.absoluteFilePath()).toUtf8();
+        view->detects_from_text = detect_language(byte_view(view->language_path)) == Language::Plain;
+        if (view->mode == Language::Count)
+            set_view_language(*view, detect_view_language(*view));
+        window.tabs->setTabToolTip(tab, QDir::toNativeSeparators(info.absoluteFilePath()));
+    }
+
+    view->file_stamp = read_file_stamp(fs_path(view->file_path));
+    view->file_missing = false;
+    mark_view_saved(*view);
+    window.tabs->setTabText(tab, tab_label(*view));
+    if (view == active_view(window))
+        show_active_tab(window);
+    return true;
+}
+
+//
+// The session: every window and tab, kept in the program's data folder, so quitting never asks and never loses work.
+//
+
+// session_path is session.ini, which lists the windows and their tabs. Text that isn't in a file, unsaved changes or
+// text never saved, is in drafts_folder as <draft number>.txt. Both are empty unless this process owns the session,
+// which one process at a time does. The others ask about changed tabs as they quit.
+static QString session_path;
+static QString drafts_folder;
+static std::string written_session;             // session.ini as last written
+static std::vector<uint32_t> written_drafts;    // the drafts it names, and at first every draft file found
+static uint32_t next_draft_number = 1;
+static uint32_t session_version_total;          // the tabs' text versions added up, when the session was last looked at
+static bool session_ended;                      // the program is quitting, with the session written as it stays
+
+static const char *const LINE_ENDING_NAMES[] = {"lf", "crlf", "cr"};    // by LineEnding
+
+static QString draft_path(uint32_t number)
+{
+    return drafts_folder + QString::number(number) + QStringLiteral(".txt");
+}
+
+// Takes the session in a data folder, and numbers new drafts after the ones there.
+static void start_session(const QString &data_folder)
+{
+    session_path = data_folder + QStringLiteral("/session.ini");
+    drafts_folder = data_folder + QStringLiteral("/drafts/");
+    QDir().mkpath(drafts_folder);
+
+    QStringList names = QDir(drafts_folder).entryList({QStringLiteral("*.txt")}, QDir::Files);
+    for (const QString &name : names) {
+        bool is_number;
+        uint32_t number = name.chopped(4).toUInt(&is_number);
+        if (is_number) {
+            written_drafts.push_back(number);
+            next_draft_number = std::max(next_draft_number, number + 1);
+        }
+    }
+}
+
+// Writes the tab's text to its draft in one step, so a write that fails leaves the draft as it was.
+static bool write_draft(TextView &view)
+{
+    QByteArray bytes = QStringView(view.text.units.data(), qsizetype(view.text.units.size())).toUtf8();
+    QSaveFile file(draft_path(view.draft_number));
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        return false;
+
+    view.draft_text_version = view.text_version;
+    return true;
+}
+
+// Writes the drafts whose text changed, then session.ini if it changed, then deletes the drafts it no longer names.
+// Drafts go first, so session.ini never names one that isn't there. Says whether the session is written, which it
+// can't be without one. With when_idle, it writes nothing while text keeps changing from one call to the next, so
+// typing into a large file doesn't write it over and over, and only a failed write returns false.
+static bool write_session(bool when_idle)
+{
+    if (session_path.isEmpty())
+        return false;
+    if (session_ended)
+        return true;
+
+    // The windows, the active one last so it opens on top.
+    std::vector<EditorWindow *> windows;
+    EditorWindow *active = dynamic_cast<EditorWindow *>(QApplication::activeWindow());
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *window = dynamic_cast<EditorWindow *>(widget);
+        if (window && window != active && window->isVisible())
+            windows.push_back(window);
+    }
+    if (active && active->isVisible())
+        windows.push_back(active);
+
+    // session.ini: a window line, then each tab's fields, ending with its tab line.
+    std::string session;
+    std::vector<uint32_t> drafts;
+    std::vector<TextView *> stale_drafts;
+    uint32_t version_total = 0;
+    for (EditorWindow *window : windows) {
+        session += "window = ";
+        session += window->saveGeometry().toHex().constData();
+        session += '\n';
+
+        for (int index = 0; index < window->tabs->count(); ++index) {
+            TextView &view = *static_cast<TextView *>(window->tabs->widget(index));
+
+            // Text that isn't in its file has a draft, whose text versions count toward the wait for typing. A new
+            // draft takes a number, and a version the text isn't at, so it's written.
+            if (!view.file_path.isEmpty() && !view.text.modified && !view.file_missing) {
+                view.draft_number = 0;
+            } else {
+                if (!view.draft_number) {
+                    view.draft_number = next_draft_number;
+                    view.draft_text_version = view.text_version - 1;
+                    next_draft_number += 1;
+                }
+                if (view.draft_text_version != view.text_version)
+                    stale_drafts.push_back(&view);
+                drafts.push_back(view.draft_number);
+                version_total += view.text_version;
+            }
+
+            char fields[320];
+            std::snprintf(fields, sizeof fields,
+                          "draft = %u\nmodified = %s\nline_ending = %s\nbom = %s\nfile_time = %lld\nfile_size = %lld\n"
+                          "caret = %u\nanchor = %u\ntop_line = %u\ncurrent = %s\n",
+                          view.draft_number, view.text.modified ? "true" : "false", LINE_ENDING_NAMES[int(view.file_format.newline)],
+                          view.file_format.bom ? "true" : "false", (long long)view.file_stamp.write_time,
+                          (long long)view.file_stamp.size, view.caret, view.anchor, view.top_line,
+                          &view == active_view(*window) ? "true" : "false");
+            session += fields;
+            if (!view.file_path.isEmpty()) {
+                session += "file = ";
+                session += view.language_path.constData();
+                session += '\n';
+            }
+            if (view.mode != Language::Count) {
+                session += "language = ";
+                session += language_info(view.mode).name;
+                session += '\n';
+            }
+            session += "tab = ";
+            session += view.name.toUtf8().constData();
+            session += '\n';
+        }
+    }
+
+    // Text that changed since the last look is still being typed, so it waits.
+    bool text_changed = version_total != session_version_total;
+    session_version_total = version_total;
+    if (when_idle && text_changed)
+        return true;
+
+    for (TextView *view : stale_drafts) {
+        if (!write_draft(*view))
+            return false;
+    }
+    if (session == written_session)
+        return true;
+
+    QSaveFile file(session_path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(session.data(), qint64(session.size())) != qint64(session.size()) ||
+        !file.commit())
+        return false;
+
+    // The drafts session.ini no longer names go: their tabs were saved or closed.
+    for (uint32_t number : written_drafts) {
+        bool is_named = false;
+        for (uint32_t draft : drafts)
+            is_named = is_named || draft == number;
+        if (!is_named)
+            QFile::remove(draft_path(number));
+    }
+    written_session = session;
+    written_drafts = drafts;
+    return true;
+}
+
+// Every second: the shown tabs' files while the editor is in front, and the session.
+static void check_files_and_write_session()
+{
+    if (QGuiApplication::applicationState() == Qt::ApplicationActive)
+        check_files_on_disk(false);
+    write_session(true);
+}
+
+// Coming to the front, the editor takes up at once what changed on disk while it was behind.
+static void application_state_changed(Qt::ApplicationState state)
+{
+    if (state == Qt::ApplicationActive)
+        check_files_on_disk(true);
+}
+
+// The program is quitting: the session is written now and stays as it is. Says whether it was, which it can't be
+// without a session.
+static bool end_session()
+{
+    // A file deleted behind a tab nobody looked at leaves the text as the only copy, which the session keeps.
+    if (!session_path.isEmpty() && !session_ended)
+        check_files_on_disk(true);
+    session_ended = write_session(false);
+    return session_ended;
+}
+
+// Asks whether to save a tab's changes before it closes. Says whether it may close.
+static bool confirm_close_tab(EditorWindow &window, TextView *view)
+{
+    if (!view->text.modified && !view->file_missing)
+        return true;
+
+    QString question = view->text.modified ? QStringLiteral("Save changes to %1?") : QStringLiteral("%1 was deleted on disk. Save it?");
+    QMessageBox::StandardButton choice = QMessageBox::question(&window, QStringLiteral("Unsaved Changes"), question.arg(view->name),
+                                                               QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+                                                               QMessageBox::Cancel);
+    if (choice == QMessageBox::Save)
+        return save_tab(window, view, false);
+    return choice == QMessageBox::Discard;
+}
+
+static bool confirm_close(EditorWindow &window)
+{
+    for (int index = 0; index < window.tabs->count(); ++index) {
+        if (!confirm_close_tab(window, static_cast<TextView *>(window.tabs->widget(index))))
+            return false;
+    }
+
+    return true;
+}
+
+// Closes a tab, after asking about its changes unless ask is false.
+static void close_tab(EditorWindow &window, TextView *view, bool ask)
+{
+    if (ask && !confirm_close_tab(window, view))
+        return;
+
+    if (window.run_view == view)
+        window.run_view = nullptr;
+    window.tabs->removeTab(window.tabs->indexOf(view));
+    delete view;
+}
+
+// Exit: the session keeps every tab as it is. Without one, every window asks about its changed tabs, this one first,
+// and a Cancel anywhere keeps them all open.
+static void quit_application(EditorWindow &window)
+{
+    std::vector<EditorWindow *> windows;
+    windows.push_back(&window);
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *other = dynamic_cast<EditorWindow *>(widget);
+        if (other && other != &window && other->isVisible())
+            windows.push_back(other);
+    }
+
+    if (!end_session()) {
+        for (EditorWindow *each : windows) {
+            if (!confirm_close(*each))
+                return;
+        }
+    }
+    for (EditorWindow *each : windows) {
+        each->close_approved = true;
+        each->close();
+    }
+}
+
+//
+// Themes and text appearance.
+//
+
+// The theme with this name, or Monokai.
+static const Theme &find_theme(std::string_view name)
+{
+    const Theme *monokai = &themes[0];
+    for (const Theme &theme : themes) {
+        if (name == theme.name)
+            return theme;
+        if (std::string_view(theme.name) == "Monokai")
+            monokai = &theme;
+    }
+
+    return *monokai;
+}
+
+//
+// The settings window.
+//
+
+// A page of the settings window: the sidebar group it's under, its name, and other words the search finds it by.
+struct SettingsPage {
+    const char *group;
+    const char *title;
+    const char *keywords;
+};
+
+static const int SETTINGS_PAGE_COUNT = 6;
+static const SettingsPage SETTINGS_PAGES[SETTINGS_PAGE_COUNT] = {
+    {"Appearance", "Color Theme", "theme color colour scheme dark light"},
+    {"Appearance", "Text Rendering", "stroke weight saturation brightness contrast"},
+    {"Editor", "General", "line numbers gutter"},
+    {"Editor", "Font", "font family typeface size line height spacing monospaced"},
+    {"Vim", "General", "vim mode search ignore case smart case highlight matches incremental clipboard yank flash relative line numbers"},
+    {"Vim", "Control Keys", "ctrl control keys shortcuts handle"},
+};
+
+// Vim's on-or-off settings, on the Vim page in their groups. Each tip names Vim's own option.
+struct VimOption {
+    const char *group;
+    const char *label;
+    bool VimSettings::*value;
+    const char *tip;
+};
+
+static const int VIM_OPTION_COUNT = 7;
+static const VimOption VIM_OPTIONS[VIM_OPTION_COUNT] = {
+    {"Search", "&Ignore case", &VimSettings::ignore_case, "Searches match capital and small letters alike (ignorecase)."},
+    {"Search", "S&mart case", &VimSettings::smart_case, "With Ignore case, a search with a capital letter in it matches case (smartcase)."},
+    {"Search", "&Highlight matches", &VimSettings::highlight_search, "Every match of the last search shows (hlsearch)."},
+    {"Search", "Search as you &type", &VimSettings::incremental_search, "The next match shows while the search is typed (incsearch)."},
+    {"Editing", "Use the system &clipboard", &VimSettings::system_clipboard,
+     "Yanks, deletes and puts without a register name use the clipboard, as the + register does (clipboard=unnamedplus)."},
+    {"Editing", "&Flash yanked text", &VimSettings::flash_yank, "Yanked text flashes as it's yanked."},
+    {"Display", "&Relative line numbers", &VimSettings::relative_line_numbers,
+     "Line numbers count up and down from the caret's line, which shows its own (relativenumber)."},
+};
+
+// A search field over a tree of the pages by group on the left; the page on the right under its name, with a preview
+// of the editor under it; and OK, Cancel and Apply. Every change shows at once in the preview and in every window;
+// Apply and OK keep the changes in settings.ini, and Cancel or closing the window puts back the kept settings. The
+// window is application-modal, so nothing else changes the settings while it's open, and it lives only while it's
+// open.
+struct SettingsWindow : QDialog {
+    QTreeWidget *page_tree = nullptr;
+    QTreeWidgetItem *page_items[SETTINGS_PAGE_COUNT] = {};
+    QStackedWidget *pages = nullptr;
+    QLabel *page_heading = nullptr;
+
+    QComboBox *theme_picker = nullptr;
+    int previewed_theme = -1;    // the theme the open list's highlighted row shows, or -1
+    QFontComboBox *font_picker = nullptr;
+    QCheckBox *monospaced_box = nullptr;
+    QSpinBox *font_size_box = nullptr;
+    QDoubleSpinBox *line_height_box = nullptr;
+    QSlider *appearance_sliders[APPEARANCE_CONTROL_COUNT] = {};
+    QLabel *appearance_numbers[APPEARANCE_CONTROL_COUNT] = {};
+    QCheckBox *line_numbers_box = nullptr;
+    QCheckBox *vim_mode_box = nullptr;
+    QCheckBox *vim_option_boxes[VIM_OPTION_COUNT] = {};
+    QTreeWidget *control_key_table = nullptr;
+    TextView *preview = nullptr;
+    QPushButton *apply_button = nullptr;
+
+    // The settings in settings.ini, as the window opened or at the last Apply.
+    EditorSettings kept_settings;
+    const Theme *kept_theme = nullptr;
+
+    // Shows changes in every window a moment after the controls change, so a dragged slider restyles every tab at
+    // most once in 40 ms. The preview shows them at once.
+    int show_timer = 0;
+
+    explicit SettingsWindow(QWidget *parent) : QDialog(parent) {}
+    void accept() override;
+    void reject() override;
+    void timerEvent(QTimerEvent *event) override;
+    bool eventFilter(QObject *object, QEvent *event) override;
+
+    void page_chosen(QTreeWidgetItem *item);
+    void search_changed(const QString &text);
+    void controls_changed();
+    void theme_highlighted(int row);
+    void end_theme_preview();
+    void font_chosen();
+    void monospaced_toggled(bool only_monospaced);
+    void reset_text_rendering();
+    void apply_settings();
+};
+
+// A page, laid out from the top.
+static QVBoxLayout *add_settings_page(QStackedWidget *pages)
+{
+    QWidget *page = new QWidget;
+    pages->addWidget(page);
+    QVBoxLayout *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    return layout;
+}
+
+// A group box holding a form whose fields keep their own width, as a page's part.
+static QFormLayout *add_settings_group(QVBoxLayout *page, const char *title)
+{
+    QGroupBox *group = new QGroupBox(QString::fromLatin1(title));
+    page->addWidget(group);
+    QFormLayout *form = new QFormLayout(group);
+    form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+    return form;
+}
+
+static void show_settings_window(EditorWindow &window)
+{
+    SettingsWindow *settings = new SettingsWindow(&window);
+    settings->setAttribute(Qt::WA_DeleteOnClose);
+    settings->setWindowModality(Qt::ApplicationModal);
+    settings->setWindowTitle(QStringLiteral("Settings"));
+    settings->kept_settings = editor_settings;
+    settings->kept_theme = current_theme;
+
+    // The pages, in SETTINGS_PAGES's order.
+    QStackedWidget *pages = new QStackedWidget;
+    QVBoxLayout *theme_page = add_settings_page(pages);
+    QVBoxLayout *text_page = add_settings_page(pages);
+    QVBoxLayout *general_page = add_settings_page(pages);
+    QVBoxLayout *font_page = add_settings_page(pages);
+    QVBoxLayout *vim_page = add_settings_page(pages);
+    QVBoxLayout *control_keys_page = add_settings_page(pages);
+
+    // Color Theme: light themes then dark ones under headings, each list alphabetical, as AppKit's theme menu lists
+    // them. A heading can't be chosen, and the arrow keys pass over it.
+    QFormLayout *theme_form = add_settings_group(theme_page, "Color Theme");
+    QComboBox *theme_picker = new QComboBox;
+    theme_picker->setAccessibleName(QStringLiteral("Color theme"));
+    theme_picker->setMaxVisibleItems(24);
+    QStandardItemModel *theme_rows = static_cast<QStandardItemModel *>(theme_picker->model());
+    QFont heading_font = theme_picker->font();
+    heading_font.setBold(true);
+    for (int dark = 0; dark < 2; ++dark) {
+        if (dark)
+            theme_picker->insertSeparator(theme_picker->count());
+        theme_picker->addItem(QString::fromLatin1(dark ? "Dark" : "Light"), -1);
+        QStandardItem *heading = theme_rows->item(theme_picker->count() - 1);
+        heading->setFlags(Qt::NoItemFlags);
+        heading->setFont(heading_font);
+
+        int first = theme_picker->count();
+        for (int index = 0; index < THEME_COUNT; ++index) {
+            if (themes[index].dark != bool(dark))
+                continue;
+            QString name = QString::fromLatin1(themes[index].name);
+            int row = first;
+            while (row < theme_picker->count() && theme_picker->itemText(row).compare(name, Qt::CaseInsensitive) < 0)
+                row += 1;
+            theme_picker->insertItem(row, name, index);
+        }
+    }
+    theme_picker->setCurrentIndex(theme_picker->findData(int(current_theme - themes)));
+    theme_form->addRow(QStringLiteral("Theme:"), theme_picker);
+    theme_page->addStretch(1);
+
+    // Text Rendering: a slider for each control, with its value beside it, and Reset.
+    QFormLayout *text_form = add_settings_group(text_page, "Text Rendering");
+    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
+        const AppearanceControl &control = APPEARANCE_CONTROLS[index];
+        QSlider *slider = new QSlider(Qt::Horizontal);
+        slider->setRange(control.minimum, control.maximum);
+        slider->setPageStep(5);
+        slider->setValue(editor_settings.text_appearance.*control.value);
+        slider->setMinimumWidth(280);
+        slider->setAccessibleName(QString::fromLatin1(control.label));
+        QLabel *number = new QLabel(QString::number(slider->value()) + u'%');
+        number->setMinimumWidth(number->fontMetrics().horizontalAdvance(QStringLiteral("160%")) + 4);
+        number->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        QHBoxLayout *row = new QHBoxLayout;
+        row->addWidget(slider);
+        row->addWidget(number);
+        text_form->addRow(QString::fromLatin1(control.label) + u':', row);
+        settings->appearance_sliders[index] = slider;
+        settings->appearance_numbers[index] = number;
+    }
+    QPushButton *reset = new QPushButton(QStringLiteral("&Reset"));
+    reset->setToolTip(QStringLiteral("Put every text rendering control back to its default."));
+    text_form->addRow(QString(), reset);
+    text_page->addStretch(1);
+
+    // General: what shows beside the text.
+    QCheckBox *line_numbers_box = new QCheckBox(QStringLiteral("Show line &numbers"));
+    line_numbers_box->setChecked(editor_settings.show_line_numbers);
+    add_settings_group(general_page, "Display")->addRow(line_numbers_box);
+    general_page->addStretch(1);
+
+    // Vim: Vim mode, then its options by group.
+    QCheckBox *vim_mode_box = new QCheckBox(QStringLiteral("&Vim mode"));
+    vim_mode_box->setChecked(editor_settings.vim_mode);
+    vim_mode_box->setToolTip(QStringLiteral("Edit with Vim's modes and keys."));
+    add_settings_group(vim_page, "Vim")->addRow(vim_mode_box);
+    QFormLayout *option_form = nullptr;
+    for (int index = 0; index < VIM_OPTION_COUNT; ++index) {
+        const VimOption &option = VIM_OPTIONS[index];
+        if (!index || std::string_view(option.group) != VIM_OPTIONS[index - 1].group)
+            option_form = add_settings_group(vim_page, option.group);
+        QCheckBox *box = new QCheckBox(QString::fromUtf8(option.label));
+        box->setChecked(editor_settings.vim.*option.value);
+        box->setToolTip(QString::fromUtf8(option.tip));
+        option_form->addRow(box);
+        settings->vim_option_boxes[index] = box;
+    }
+    vim_page->addStretch(1);
+
+    // Control Keys: a row for each Control key Vim has, checked when Vim takes it.
+    QLabel *control_keys_note = new QLabel(QStringLiteral("A checked key does what it does in Vim. An unchecked one does what it does "
+                                                          "without Vim, so Ctrl+F finds and Ctrl+W closes the tab."));
+    control_keys_note->setWordWrap(true);
+    control_keys_page->addWidget(control_keys_note);
+    QTreeWidget *control_key_table = new QTreeWidget;
+    control_key_table->setAccessibleName(QStringLiteral("Control keys Vim takes"));
+    control_key_table->setRootIsDecorated(false);
+    control_key_table->setUniformRowHeights(true);
+#ifdef Q_OS_MAC
+    control_key_table->setHeaderLabels({QStringLiteral("Key"), QStringLiteral("In Vim")});
+#else
+    control_key_table->setHeaderLabels({QStringLiteral("Key"), QStringLiteral("In Vim"), QStringLiteral("Without Vim")});
+#endif
+    for (const VimControlKey &control : VIM_CONTROL_KEYS) {
+        QTreeWidgetItem *row = new QTreeWidgetItem(control_key_table);
+        row->setText(0, QStringLiteral("Ctrl+") + QChar(control.letter));
+        row->setText(1, QString::fromLatin1(control.in_vim));
+        row->setText(2, QString::fromLatin1(control.without_vim));
+        row->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+        bool taken = editor_settings.vim.control_keys.find(control.letter) != std::string::npos;
+        row->setCheckState(0, taken ? Qt::Checked : Qt::Unchecked);
+    }
+    control_key_table->resizeColumnToContents(0);
+    control_key_table->setColumnWidth(0, control_key_table->columnWidth(0) + 12);
+    control_key_table->setColumnWidth(1, 300);
+    int rows_height = control_key_table->sizeHintForRow(0) * VIM_CONTROL_KEY_COUNT;
+    control_key_table->setMinimumHeight(rows_height + control_key_table->header()->sizeHint().height() + 2 * control_key_table->frameWidth());
+    control_keys_page->addWidget(control_key_table);
+
+    // Font: the monospaced families, then the size and the line height side by side.
+    QFormLayout *font_form = add_settings_group(font_page, "Font");
+    QFontComboBox *font_picker = new QFontComboBox;
+    font_picker->setFontFilters(QFontComboBox::MonospacedFonts);
+    font_picker->setEditable(false);
+    font_picker->setAccessibleName(QStringLiteral("Font"));
+    QFont shown_font = default_code_font();
+    if (!editor_settings.font_name.empty())
+        shown_font.setFamily(QString::fromStdString(editor_settings.font_name));
+    font_picker->setCurrentFont(shown_font);
+    QCheckBox *monospaced_box = new QCheckBox(QStringLiteral("&Monospaced only"));
+    monospaced_box->setChecked(true);
+    monospaced_box->setToolTip(QStringLiteral("List only fonts whose characters are all the same width."));
+    QHBoxLayout *font_row = new QHBoxLayout;
+    font_row->addWidget(font_picker);
+    font_row->addSpacing(12);
+    font_row->addWidget(monospaced_box);
+    font_form->addRow(QStringLiteral("&Font:"), font_row);
+    static_cast<QLabel *>(font_form->labelForField(font_row))->setBuddy(font_picker);
+
+    QSpinBox *font_size_box = new QSpinBox;
+    font_size_box->setRange(MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
+    font_size_box->setSuffix(QStringLiteral(" px"));
+    font_size_box->setValue(editor_settings.font_size);
+    font_size_box->setAccessibleName(QStringLiteral("Font size"));
+    font_size_box->setToolTip(QStringLiteral("Editor font size in logical pixels, before display scaling."));
+    QDoubleSpinBox *line_height_box = new QDoubleSpinBox;
+    line_height_box->setRange(MINIMUM_LINE_HEIGHT / 100.0, MAXIMUM_LINE_HEIGHT / 100.0);
+    line_height_box->setSingleStep(0.1);
+    line_height_box->setDecimals(1);
+    line_height_box->setValue(editor_settings.line_height / 100.0);
+    line_height_box->setAccessibleName(QStringLiteral("Line height"));
+    line_height_box->setToolTip(QStringLiteral("Each line's height, as a multiple of the font's own line spacing."));
+    QLabel *line_height_label = new QLabel(QStringLiteral("&Line height:"));
+    line_height_label->setBuddy(line_height_box);
+    QHBoxLayout *size_row = new QHBoxLayout;
+    size_row->addWidget(font_size_box);
+    size_row->addSpacing(16);
+    size_row->addWidget(line_height_label);
+    size_row->addWidget(line_height_box);
+    size_row->addStretch(1);
+    font_form->addRow(QStringLiteral("&Size:"), size_row);
+    static_cast<QLabel *>(font_form->labelForField(size_row))->setBuddy(font_size_box);
+    font_page->addStretch(1);
+
+    // The preview: the sample as the editor shows it, with "active" selected on the caret's line. It's an editor
+    // like any other, to click and select in, and anything typed into it goes with the window.
+    QGroupBox *preview_group = new QGroupBox(QStringLiteral("Preview"));
+    QVBoxLayout *preview_layout = new QVBoxLayout(preview_group);
+    TextView *preview = new TextView(QStringLiteral("preview.rs"), QString::fromUtf8(SAMPLE_MAIN), QString(), *current_theme,
+                                     editor_settings.font_size, editor_settings.text_appearance);
+    preview->setMinimumHeight(170);
+    uint32_t word = line_start(*preview, 6) + 8;
+    set_selection(*preview, word, word + 6);
+    show_settings_in_view(*preview);
+    preview_layout->addWidget(preview);
+
+    // The sidebar: a search field over the tree of pages, groups in bold, on the color of a list.
+    QLineEdit *search = new QLineEdit;
+    search->setPlaceholderText(QStringLiteral("Search settings"));
+    search->setAccessibleName(QStringLiteral("Search settings"));
+    search->setClearButtonEnabled(true);
+    QIcon find_icon = QIcon::fromTheme(QIcon::ThemeIcon::EditFind);
+    if (!find_icon.isNull())
+        search->addAction(find_icon, QLineEdit::LeadingPosition);
+
+    QTreeWidget *page_tree = new QTreeWidget;
+    page_tree->setAccessibleName(QStringLiteral("Settings pages"));
+    page_tree->setHeaderHidden(true);
+    page_tree->setFrameShape(QFrame::NoFrame);
+    page_tree->setUniformRowHeights(true);
+    QSize row_size(0, page_tree->fontMetrics().height() + 12);
+    QTreeWidgetItem *group_item = nullptr;
+    for (int index = 0; index < SETTINGS_PAGE_COUNT; ++index) {
+        const SettingsPage &page = SETTINGS_PAGES[index];
+        QString group = QString::fromLatin1(page.group);
+        if (!group_item || group_item->text(0) != group) {
+            group_item = new QTreeWidgetItem(page_tree, {group});
+            group_item->setFont(0, heading_font);
+            group_item->setSizeHint(0, row_size);
+        }
+        QTreeWidgetItem *item = new QTreeWidgetItem(group_item, {QString::fromLatin1(page.title)});
+        item->setData(0, Qt::UserRole, index);
+        item->setSizeHint(0, row_size);
+        settings->page_items[index] = item;
+    }
+    page_tree->expandAll();
+
+    QFrame *sidebar = new QFrame;
+    sidebar->setAutoFillBackground(true);
+    sidebar->setBackgroundRole(QPalette::Base);
+    int sidebar_width = QFontMetrics(heading_font).horizontalAdvance(QStringLiteral("Text Rendering")) + 2 * page_tree->indentation() + 48;
+    sidebar->setFixedWidth(qMax(sidebar_width, 200));
+    QVBoxLayout *search_row = new QVBoxLayout;
+    search_row->setContentsMargins(8, 8, 8, 6);
+    search_row->addWidget(search);
+    QVBoxLayout *sidebar_layout = new QVBoxLayout(sidebar);
+    sidebar_layout->setContentsMargins(0, 0, 0, 0);
+    sidebar_layout->setSpacing(0);
+    sidebar_layout->addLayout(search_row);
+    sidebar_layout->addWidget(page_tree, 1);
+
+    // The page under its name, as "Group › Page", and the preview under both.
+    QLabel *page_heading = new QLabel;
+    QFont page_heading_font = heading_font;
+    page_heading_font.setPointSizeF(heading_font.pointSizeF() + 1);
+    page_heading->setFont(page_heading_font);
+    QVBoxLayout *right = new QVBoxLayout;
+    right->setContentsMargins(14, 10, 12, 0);
+    right->addWidget(page_heading);
+    right->addSpacing(4);
+    right->addWidget(pages);
+    right->addWidget(preview_group, 1);
+
+    QFrame *divider = new QFrame;
+    divider->setFrameShape(QFrame::VLine);
+    divider->setFrameShadow(QFrame::Plain);
+    divider->setForegroundRole(QPalette::Mid);
+    QHBoxLayout *body = new QHBoxLayout;
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(0);
+    body->addWidget(sidebar);
+    body->addWidget(divider);
+    body->addLayout(right, 1);
+
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply);
+    QVBoxLayout *layout = new QVBoxLayout(settings);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->addLayout(body, 1);
+    QVBoxLayout *button_row = new QVBoxLayout;
+    button_row->setContentsMargins(12, 10, 12, 12);
+    button_row->addWidget(buttons);
+    layout->addLayout(button_row);
+
+    settings->page_tree = page_tree;
+    settings->pages = pages;
+    settings->page_heading = page_heading;
+    settings->theme_picker = theme_picker;
+    settings->font_picker = font_picker;
+    settings->monospaced_box = monospaced_box;
+    settings->font_size_box = font_size_box;
+    settings->line_height_box = line_height_box;
+    settings->line_numbers_box = line_numbers_box;
+    settings->vim_mode_box = vim_mode_box;
+    settings->control_key_table = control_key_table;
+    settings->preview = preview;
+    settings->apply_button = buttons->button(QDialogButtonBox::Apply);
+    settings->apply_button->setEnabled(false);
+
+    // Every control reports to one place, which reads them all.
+    QObject::connect(page_tree, &QTreeWidget::currentItemChanged, settings, &SettingsWindow::page_chosen);
+    QObject::connect(search, &QLineEdit::textChanged, settings, &SettingsWindow::search_changed);
+    QObject::connect(theme_picker, &QComboBox::currentIndexChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(theme_picker, &QComboBox::highlighted, settings, &SettingsWindow::theme_highlighted);
+    theme_picker->view()->window()->installEventFilter(settings);
+    QObject::connect(font_picker, &QFontComboBox::activated, settings, &SettingsWindow::font_chosen);
+    QObject::connect(monospaced_box, &QCheckBox::toggled, settings, &SettingsWindow::monospaced_toggled);
+    QObject::connect(font_size_box, &QSpinBox::valueChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(line_height_box, &QDoubleSpinBox::valueChanged, settings, &SettingsWindow::controls_changed);
+    for (QSlider *slider : settings->appearance_sliders)
+        QObject::connect(slider, &QSlider::valueChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(line_numbers_box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
+    QObject::connect(vim_mode_box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
+    for (QCheckBox *box : settings->vim_option_boxes)
+        QObject::connect(box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
+    QObject::connect(control_key_table, &QTreeWidget::itemChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(reset, &QPushButton::clicked, settings, &SettingsWindow::reset_text_rendering);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, settings, &SettingsWindow::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, settings, &SettingsWindow::reject);
+    QObject::connect(settings->apply_button, &QPushButton::clicked, settings, &SettingsWindow::apply_settings);
+
+    page_tree->setCurrentItem(settings->page_items[0]);
+    settings->resize(820, 600);
+    settings->show();
+    search->setFocus();
+}
+
+// A page chosen in the tree shows with its name. A group shows its first page that the search left.
+void SettingsWindow::page_chosen(QTreeWidgetItem *item)
+{
+    if (!item)
+        return;
+    for (int child = 0; child < item->childCount(); ++child) {
+        if (!item->child(child)->isHidden()) {
+            page_tree->setCurrentItem(item->child(child));
+            return;
+        }
+    }
+    if (item->childCount() > 0)
+        return;
+
+    // The page shown takes its own height, and the preview the rest: hidden pages don't count toward the stack's size.
+    int index = item->data(0, Qt::UserRole).toInt();
+    for (int page = 0; page < pages->count(); ++page) {
+        QSizePolicy::Policy policy = page == index ? QSizePolicy::Preferred : QSizePolicy::Ignored;
+        pages->widget(page)->setSizePolicy(policy, policy);
+    }
+    pages->setCurrentIndex(index);
+    page_heading->setText(QString::fromLatin1(SETTINGS_PAGES[index].group) + QStringLiteral("  \u203a  ") +
+                          QString::fromLatin1(SETTINGS_PAGES[index].title));
+}
+
+// The tree keeps the pages whose names or words have every word typed, and the groups that keep a page. When the
+// page shown goes, the first one left shows.
+void SettingsWindow::search_changed(const QString &text)
+{
+    QStringList words = text.split(u' ', Qt::SkipEmptyParts);
+    for (int index = 0; index < SETTINGS_PAGE_COUNT; ++index) {
+        const SettingsPage &page = SETTINGS_PAGES[index];
+        QString searched = QString::fromLatin1(page.group) + u' ' + QString::fromLatin1(page.title) + u' ' + QString::fromLatin1(page.keywords);
+        bool found = true;
+        for (const QString &word : words)
+            found = found && searched.contains(word, Qt::CaseInsensitive);
+        page_items[index]->setHidden(!found);
+    }
+
+    QTreeWidgetItem *first_found = nullptr;
+    for (int group = 0; group < page_tree->topLevelItemCount(); ++group) {
+        QTreeWidgetItem *group_item = page_tree->topLevelItem(group);
+        bool has_page = false;
+        for (int child = 0; child < group_item->childCount(); ++child) {
+            if (!group_item->child(child)->isHidden()) {
+                has_page = true;
+                if (!first_found)
+                    first_found = group_item->child(child);
+            }
+        }
+        group_item->setHidden(!has_page);
+    }
+
+    QTreeWidgetItem *current = page_tree->currentItem();
+    if (first_found && (!current || current->isHidden()))
+        page_tree->setCurrentItem(first_found);
+}
+
+// A family chosen in the font box. Only a choice changes the font: when the font in use isn't listed, the box shows
+// another without choosing it.
+void SettingsWindow::font_chosen()
+{
+    QString family = font_picker->currentFont().family();
+    editor_settings.font_name = family == default_code_font().family() ? std::string() : family.toStdString();
+    controls_changed();
+}
+
+// The font box lists monospaced fonts or every font, still showing the font in use when it's listed.
+void SettingsWindow::monospaced_toggled(bool only_monospaced)
+{
+    QFont shown = default_code_font();
+    if (!editor_settings.font_name.empty())
+        shown.setFamily(QString::fromStdString(editor_settings.font_name));
+    font_picker->setFontFilters(only_monospaced ? QFontComboBox::MonospacedFonts : QFontComboBox::AllFonts);
+    font_picker->setCurrentFont(shown);
+}
+
+// While the theme list is open, the theme of the row the arrow keys or the mouse are on shows, as if chosen. Closing
+// the list without choosing puts back the chosen one.
+void SettingsWindow::theme_highlighted(int row)
+{
+    previewed_theme = theme_picker->itemData(row).toInt();
+    controls_changed();
+}
+
+// The theme list's window hiding, however the list closed, ends the preview once Qt has finished closing it: a click
+// hides the list before the clicked row becomes the chosen one, and the preview must end on that row.
+bool SettingsWindow::eventFilter(QObject *object, QEvent *event)
+{
+    if (object == theme_picker->view()->window() && event->type() == QEvent::Hide && previewed_theme >= 0)
+        QTimer::singleShot(0, this, &SettingsWindow::end_theme_preview);
+    return QDialog::eventFilter(object, event);
+}
+
+// The chosen theme shows, and the list's highlight goes back to it, where the list opens next, without previewing
+// again. The settings window is hidden by then when it's closing, and then its controls aren't read again.
+void SettingsWindow::end_theme_preview()
+{
+    if (previewed_theme < 0 || !isVisible())
+        return;
+    QSignalBlocker quiet(theme_picker);
+    theme_picker->view()->setCurrentIndex(theme_picker->model()->index(theme_picker->currentIndex(), 0));
+    previewed_theme = -1;
+    controls_changed();
+}
+
+// The settings become what the controls say, the preview shows them now, and every window a moment later.
+void SettingsWindow::controls_changed()
+{
+    int theme = previewed_theme >= 0 ? previewed_theme : theme_picker->currentData().toInt();
+    if (theme >= 0)
+        current_theme = &themes[theme];
+    editor_settings.font_size = font_size_box->value();
+    editor_settings.line_height = int(std::lround(line_height_box->value() * 100));
+    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
+        int value = appearance_sliders[index]->value();
+        editor_settings.text_appearance.*APPEARANCE_CONTROLS[index].value = value;
+        appearance_numbers[index]->setText(QString::number(value) + u'%');
+    }
+    editor_settings.show_line_numbers = line_numbers_box->isChecked();
+    editor_settings.vim_mode = vim_mode_box->isChecked();
+    for (int index = 0; index < VIM_OPTION_COUNT; ++index)
+        editor_settings.vim.*VIM_OPTIONS[index].value = vim_option_boxes[index]->isChecked();
+    editor_settings.vim.control_keys.clear();
+    for (int row = 0; row < VIM_CONTROL_KEY_COUNT; ++row) {
+        if (control_key_table->topLevelItem(row)->checkState(0) == Qt::Checked)
+            editor_settings.vim.control_keys.push_back(VIM_CONTROL_KEYS[row].letter);
+    }
+
+    show_settings_in_view(*preview);
+    if (!show_timer)
+        show_timer = startTimer(40);
+
+    // Apply has something to do while the settings differ from the kept ones.
+    bool changed = current_theme != kept_theme || editor_settings.font_name != kept_settings.font_name ||
+                   editor_settings.font_size != kept_settings.font_size || editor_settings.line_height != kept_settings.line_height ||
+                   editor_settings.show_line_numbers != kept_settings.show_line_numbers || editor_settings.vim_mode != kept_settings.vim_mode;
+    for (const AppearanceControl &control : APPEARANCE_CONTROLS)
+        changed = changed || editor_settings.text_appearance.*control.value != kept_settings.text_appearance.*control.value;
+    for (const VimOption &option : VIM_OPTIONS)
+        changed = changed || editor_settings.vim.*option.value != kept_settings.vim.*option.value;
+    changed = changed || editor_settings.vim.control_keys != kept_settings.vim.control_keys;
+    apply_button->setEnabled(changed);
+}
+
+void SettingsWindow::timerEvent(QTimerEvent *event)
+{
+    if (event->timerId() != show_timer) {
+        QDialog::timerEvent(event);
+        return;
+    }
+
+    killTimer(show_timer);
+    show_timer = 0;
+    show_settings_in_every_window();
+}
+
+// The sliders go back to their defaults together, as one change.
+void SettingsWindow::reset_text_rendering()
+{
+    TextAppearance defaults;
+    for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
+        QSlider *slider = appearance_sliders[index];
+        slider->blockSignals(true);
+        slider->setValue(defaults.*APPEARANCE_CONTROLS[index].value);
+        slider->blockSignals(false);
+    }
+    controls_changed();
+}
+
+// The settings as they are become the kept ones, in settings.ini.
+void SettingsWindow::apply_settings()
+{
+    save_settings();
+    kept_settings = editor_settings;
+    kept_theme = current_theme;
+    apply_button->setEnabled(false);
+}
+
+void SettingsWindow::accept()
+{
+    apply_settings();
+    if (show_timer) {
+        killTimer(show_timer);
+        show_timer = 0;
+        show_settings_in_every_window();
+    }
+    QDialog::accept();
+}
+
+// Cancel, Escape and the close box: every window goes back to the kept settings.
+void SettingsWindow::reject()
+{
+    if (show_timer) {
+        killTimer(show_timer);
+        show_timer = 0;
+    }
+    editor_settings = kept_settings;
+    current_theme = kept_theme;
+    show_settings_in_every_window();
+    QDialog::reject();
+}
+
+#ifdef SHOWS_MEMORY
+// The process's private working set, and its whole working set.
+static void update_memory(EditorWindow &window)
+{
+    // The EX2 layout, which recent Windows fills in, including with SDKs that predate the type.
+    struct ExtendedCounters {
+        PROCESS_MEMORY_COUNTERS_EX counters;
+        SIZE_T private_working_set;
+        ULONG64 shared_commit;
+    };
+    ExtendedCounters sample = {};
+    PROCESS_MEMORY_COUNTERS *counters = reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&sample.counters);
+    HANDLE process = GetCurrentProcess();
+
+    QString label;
+    if (GetProcessMemoryInfo(process, counters, sizeof sample) && sample.private_working_set) {
+        label = QStringLiteral("Private WS %1 MB  ·  WS %2 MB").arg(double(sample.private_working_set) / 1e6, 0, 'f', 1)
+                    .arg(double(sample.counters.WorkingSetSize) / 1e6, 0, 'f', 1);
+    } else if (GetProcessMemoryInfo(process, counters, sizeof sample.counters)) {
+        label = QStringLiteral("WS %1 MB").arg(double(sample.counters.WorkingSetSize) / 1e6, 0, 'f', 1);
+    }
+    window.memory_label->setText(label);
+}
+#endif
+
+//
+// Running.
+//
+
+// A link in the run's output: "retina-source:current#line:column:encoding" for the file that ran, or a file URL with
+// the same fragment for another file. Columns count characters (0), UTF-8 bytes (1), or UTF-16 units (2).
+static void show_run_location(void *context, const QUrl &link)
+{
+    EditorWindow &window = *static_cast<EditorWindow *>(context);
+    QStringList coordinates = link.fragment().split(u':');
+    if (coordinates.size() != 3)
+        return;
+    int row = coordinates[0].toInt();
+    int column = coordinates[1].toInt();
+    int encoding = coordinates[2].toInt();
+    if (row < 1 || column < 0)
+        return;
+
+    // The file that ran is its tab, or the file again if the tab closed.
+    bool ran = link.scheme() == QLatin1StringView("retina-source");
+    TextView *view = ran ? window.run_view : nullptr;
+    if (!view) {
+        QString path = ran ? window.run_path : link.toLocalFile();
+        if (path.isEmpty())
+            return;
+
+        QString error;
+        view = open_file(window, path, error);
+        if (!view) {
+            show_warning(window, QStringLiteral("Open Diagnostic"), error, QString());
+            return;
+        }
+    }
+
+    // The column as an offset in the line's UTF-16 units.
+    uint32_t line = uint32_t(std::min(row, int(line_count(*view))) - 1);
+    std::u16string_view text = line_text(view->text, line);
+    int remaining = std::max(0, column - 1);
+    int offset = 0;
+    if (encoding == 2) {
+        offset = std::min(remaining, int(text.size()));
+    } else {
+        while (remaining && offset < int(text.size())) {
+            char16_t unit = text[size_t(offset)];
+            bool pair = QChar::isHighSurrogate(unit) && size_t(offset) + 1 < text.size() && QChar::isLowSurrogate(text[size_t(offset) + 1]);
+            int width = encoding != 1 || unit < 0x80 ? 1 : unit < 0x800 ? 2 : pair ? 4 : 3;
+            if (remaining < width)
+                break;
+            remaining -= width;
+            offset += pair ? 2 : 1;
+        }
+    }
+
+    select_tab(window, view);
+    uint32_t position = line_start(*view, line) + uint32_t(offset);
+    set_selection(*view, position, position);
+    center_caret(*view);
+}
+
+static void show_output(EditorWindow &window)
+{
+    if (!window.run_pane) {
+        window.run_pane = new RunPane(&window);
+        window.addDockWidget(Qt::BottomDockWidgetArea, window.run_pane);
+        window.resizeDocks({window.run_pane}, {170}, Qt::Vertical);
+        window.run_pane->link_clicked = show_run_location;
+        window.run_pane->link_context = &window;
+    }
+
+    window.run_pane->show();
+}
+
+// Runs the current tab, or stops the run going on. A tab with unsaved changes, or one never saved, runs from a
+// snapshot of its text.
+static void run_current_file(EditorWindow &window)
+{
+    if (window.run_pane && run_going(*window.run_pane)) {
+        stop_run(*window.run_pane);
+        return;
+    }
+    TextView *view = active_view(window);
+    if (!view)
+        return;
+
+    show_output(window);
+    window.run_view = view;
+    window.run_path = saved_path(*view);
+    if (window.run_path.isEmpty() || view->text.modified || view->file_missing) {
+        QByteArray bytes = source_bytes(*view);
+        run_file(*window.run_pane, view->text.language, window.run_path, view->name, &bytes);
+    } else {
+        run_file(*window.run_pane, view->text.language, window.run_path, view->name, nullptr);
+    }
+}
+
+//
+// The window.
+//
+
+// A menu item for a command. Its own key comes first, so the menu shows it, then the platform's keys for the standard
+// command. QMenuBar::triggered brings every item to EditorWindow::command_chosen.
+static QAction *add_command(QMenu *menu, const char *label, Command command, QKeySequence key, QKeySequence::StandardKey standard)
+{
+    QList<QKeySequence> shortcuts = QKeySequence::keyBindings(standard);
+    if (!key.isEmpty()) {
+        shortcuts.removeAll(key);
+        shortcuts.prepend(key);
+    }
+
+    QAction *action = menu->addAction(QString::fromUtf8(label));
+    action->setData(int(command));
+    action->setShortcuts(shortcuts);
+    return action;
+}
+
+// Reads settings_path, before the first window. Values outside what the menus and sliders allow are brought inside.
+static void load_editor_settings()
+{
+    editor_settings = EditorSettings();
+    read_settings(settings_path, editor_settings);
+
+    current_theme = &find_theme(editor_settings.theme_name);
+    editor_settings.font_size = std::clamp(editor_settings.font_size, MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
+    editor_settings.line_height = std::clamp(editor_settings.line_height, MINIMUM_LINE_HEIGHT, MAXIMUM_LINE_HEIGHT);
+
+    // The Control keys go in VIM_CONTROL_KEYS's order, and only ones Vim has, so two lists of the same keys are equal.
+    std::string keys;
+    for (const VimControlKey &control : VIM_CONTROL_KEYS) {
+        if (editor_settings.vim.control_keys.find(control.letter) != std::string::npos)
+            keys.push_back(control.letter);
+    }
+    editor_settings.vim.control_keys = keys;
+    for (const AppearanceControl &control : APPEARANCE_CONTROLS) {
+        int &value = editor_settings.text_appearance.*control.value;
+        value = std::clamp(value, control.minimum, control.maximum);
+    }
+}
+
+// A window with no tabs yet.
+static EditorWindow *create_window()
+{
+    EditorWindow *window = new EditorWindow;
+    window->setAttribute(Qt::WA_DeleteOnClose);
+    window->resize(1040, 720);
+    window->setMinimumSize(510, 340);
+    window->setWindowTitle(QStringLiteral("Retina Code"));
+    window->setAcceptDrops(true);
+
+    window->tabs = new QTabWidget(window);
+    window->tabs->setDocumentMode(true);
+    window->tabs->setTabsClosable(true);
+    window->tabs->setMovable(true);
+    window->tabs->setElideMode(Qt::ElideMiddle);
+    window->setCentralWidget(window->tabs);
+
+    // The status bar: the caret's line and column, the language picker, the encoding and font size, and on Windows
+    // the memory. The picker lists Auto Detect, Plain Text, then the other languages by name.
+    window->position_label = new QLabel(window);
+    window->position_label->setContentsMargins(3, 0, 0, 0);
+    window->language_picker = new QComboBox(window);
+    window->language_picker->setAccessibleName(QStringLiteral("Language"));
+    window->language_picker->setToolTip(QStringLiteral("Choose this tab's language mode."));
+    window->language_picker->addItem(QStringLiteral("Auto Detect"), int(Language::Count));
+    window->language_picker->addItem(QString::fromUtf8(language_info(Language(0)).name), 0);
+    for (int language = 1; language < int(Language::Count); ++language) {
+        QString name = QString::fromUtf8(language_info(Language(language)).name);
+        int row = 2;
+        while (row < window->language_picker->count() && window->language_picker->itemText(row).compare(name, Qt::CaseInsensitive) < 0)
+            row += 1;
+        window->language_picker->insertItem(row, name, language);
+    }
+    window->encoding_label = new QLabel(window);
+    window->encoding_label->setToolTip(QStringLiteral("Editor font size in logical pixels, before display scaling."));
+    window->statusBar()->addWidget(window->position_label);
+    window->statusBar()->addPermanentWidget(window->language_picker);
+    window->statusBar()->addPermanentWidget(window->encoding_label);
+
+    // The menus.
+    QKeySequence none;
+    QMenu *file_menu = window->menuBar()->addMenu(QStringLiteral("&File"));
+    add_command(file_menu, "&New Tab", COMMAND_NEW_TAB, none, QKeySequence::New)->setAutoRepeat(false);
+    add_command(file_menu, "New &Window", COMMAND_NEW_WINDOW, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), QKeySequence::UnknownKey)->setAutoRepeat(false);
+    file_menu->addSeparator();
+    add_command(file_menu, "&Open…", COMMAND_OPEN, none, QKeySequence::Open)->setIcon(window->style()->standardIcon(QStyle::SP_DirOpenIcon));
+    add_command(file_menu, "&Save", COMMAND_SAVE, none, QKeySequence::Save)->setAutoRepeat(false);
+    add_command(file_menu, "Save &As…", COMMAND_SAVE_AS, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S), QKeySequence::UnknownKey)->setAutoRepeat(false);
+    file_menu->addSeparator();
+    add_command(file_menu, "&Close Tab", COMMAND_CLOSE_TAB, QKeySequence(Qt::CTRL | Qt::Key_W), QKeySequence::Close);
+    file_menu->addSeparator();
+    add_command(file_menu, "&Run Current File", COMMAND_RUN, QKeySequence(Qt::CTRL | Qt::Key_R), QKeySequence::UnknownKey)->setAutoRepeat(false);
+    file_menu->addSeparator();
+    add_command(file_menu, "&Settings…", COMMAND_SETTINGS, QKeySequence(Qt::CTRL | Qt::Key_Comma), QKeySequence::Preferences)
+        ->setMenuRole(QAction::PreferencesRole);
+    file_menu->addSeparator();
+    add_command(file_menu, "E&xit", COMMAND_EXIT, none, QKeySequence::Quit);
+
+    QMenu *edit_menu = window->menuBar()->addMenu(QStringLiteral("&Edit"));
+    add_command(edit_menu, "&Undo", COMMAND_UNDO, none, QKeySequence::Undo);
+    add_command(edit_menu, "&Redo", COMMAND_REDO, none, QKeySequence::Redo);
+    edit_menu->addSeparator();
+    add_command(edit_menu, "Cu&t", COMMAND_CUT, none, QKeySequence::Cut);
+    add_command(edit_menu, "&Copy", COMMAND_COPY, none, QKeySequence::Copy);
+    add_command(edit_menu, "&Paste", COMMAND_PASTE, none, QKeySequence::Paste);
+    add_command(edit_menu, "Select &All", COMMAND_SELECT_ALL, none, QKeySequence::SelectAll);
+    edit_menu->addSeparator();
+    add_command(edit_menu, "&Find…", COMMAND_FIND, none, QKeySequence::Find);
+    add_command(edit_menu, "Find &Next", COMMAND_FIND_NEXT, none, QKeySequence::FindNext);
+    add_command(edit_menu, "Find Pre&vious", COMMAND_FIND_PREVIOUS, none, QKeySequence::FindPrevious);
+    add_command(edit_menu, "R&eplace…", COMMAND_REPLACE, none, QKeySequence::Replace);
+    edit_menu->addSeparator();
+#ifdef Q_OS_MAC
+    // Control+/ too, and Control+Space for completions since Command+Space is Spotlight. Qt::META is the Control key.
+    add_command(edit_menu, "Toggle Line &Comment", COMMAND_TOGGLE_COMMENT, QKeySequence(Qt::CTRL | Qt::Key_Slash), QKeySequence::UnknownKey)
+        ->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Slash), QKeySequence(Qt::META | Qt::Key_Slash)});
+    add_command(edit_menu, "Show &Completions", COMMAND_SHOW_COMPLETIONS, QKeySequence(Qt::META | Qt::Key_Space), QKeySequence::UnknownKey);
+#else
+    add_command(edit_menu, "Toggle Line &Comment", COMMAND_TOGGLE_COMMENT, QKeySequence(Qt::CTRL | Qt::Key_Slash), QKeySequence::UnknownKey);
+    add_command(edit_menu, "Show &Completions", COMMAND_SHOW_COMPLETIONS, QKeySequence(Qt::CTRL | Qt::Key_Space), QKeySequence::UnknownKey);
+#endif
+
+    // The keys are Visual Studio Code's. On macOS Qt::CTRL is Command and Qt::ALT is Option.
+    QMenu *selection_menu = window->menuBar()->addMenu(QStringLiteral("&Selection"));
+    add_command(selection_menu, "Add Cursor &Above", COMMAND_CURSOR_ABOVE, QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Up), QKeySequence::UnknownKey);
+    add_command(selection_menu, "Add Cursor &Below", COMMAND_CURSOR_BELOW, QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Down), QKeySequence::UnknownKey);
+    add_command(selection_menu, "Add Cursors to &Line Ends", COMMAND_CURSORS_TO_LINE_ENDS, QKeySequence(Qt::SHIFT | Qt::ALT | Qt::Key_I),
+                QKeySequence::UnknownKey);
+    add_command(selection_menu, "Add &Next Occurrence", COMMAND_NEXT_OCCURRENCE, QKeySequence(Qt::CTRL | Qt::Key_D), QKeySequence::UnknownKey);
+    add_command(selection_menu, "Select All &Occurrences", COMMAND_ALL_OCCURRENCES, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_L),
+                QKeySequence::UnknownKey);
+    add_command(selection_menu, "&Undo Cursor Change", COMMAND_UNDO_CURSORS, QKeySequence(Qt::CTRL | Qt::Key_U), QKeySequence::UnknownKey);
+
+    // Zoom In takes Control+= too, the same key without Shift on most layouts.
+    QMenu *view_menu = window->menuBar()->addMenu(QStringLiteral("&View"));
+    QAction *zoom_in = add_command(view_menu, "Zoom &In", COMMAND_ZOOM_IN, none, QKeySequence::ZoomIn);
+    QList<QKeySequence> zoom_in_keys = zoom_in->shortcuts();
+    zoom_in_keys.removeAll(QKeySequence(Qt::CTRL | Qt::Key_Equal));
+    zoom_in_keys.append(QKeySequence(Qt::CTRL | Qt::Key_Equal));
+    zoom_in->setShortcuts(zoom_in_keys);
+    add_command(view_menu, "Zoom &Out", COMMAND_ZOOM_OUT, none, QKeySequence::ZoomOut);
+    add_command(view_menu, "&Reset Zoom", COMMAND_RESET_ZOOM, QKeySequence(Qt::CTRL | Qt::Key_0), QKeySequence::UnknownKey);
+    view_menu->addSeparator();
+    add_command(view_menu, "&Output", COMMAND_OUTPUT, none, QKeySequence::UnknownKey);
+    view_menu->addSeparator();
+    window->line_numbers_action = add_command(view_menu, "Show &Line Numbers", COMMAND_LINE_NUMBERS, none, QKeySequence::UnknownKey);
+    window->line_numbers_action->setCheckable(true);
+    window->vim_mode_action = add_command(view_menu, "&Vim Mode", COMMAND_VIM_MODE, none, QKeySequence::UnknownKey);
+    window->vim_mode_action->setCheckable(true);
+
+    QObject::connect(window->menuBar(), &QMenuBar::triggered, window, &EditorWindow::command_chosen);
+    QObject::connect(window->tabs, &QTabWidget::currentChanged, window, &EditorWindow::tab_changed);
+    QObject::connect(window->tabs, &QTabWidget::tabCloseRequested, window, &EditorWindow::tab_close_requested);
+    QObject::connect(window->language_picker, &QComboBox::activated, window, &EditorWindow::language_chosen);
+
+#ifdef SHOWS_MEMORY
+    window->memory_label = new QLabel(window);
+    window->memory_label->setToolTip(QStringLiteral("Resident memory for this process. MB = 1,000,000 bytes."));
+    window->statusBar()->addPermanentWidget(window->memory_label);
+    window->memory_timer = window->startTimer(2000);
+#endif
+
+    show_active_tab(*window);
+    return window;
+}
+
+static void new_window()
+{
+    EditorWindow *window = create_window();
+    new_tab(*window);
+    window->show();
+    window->raise();
+    window->activateWindow();
+}
+
+// A tab as session.ini describes it, gathered field by field until its tab line.
+struct SessionTab {
+    QString file_path;           // the file the tab shows, or empty for text never saved
+    int draft_number = 0;        // the draft its text is in, or 0 when its text is its file's
+    bool is_modified = false;
+    bool is_current = false;
+    FileFormat file_format;
+    FileStamp file_stamp;        // the file as the draft's text last matched it
+    Language mode = Language::Count;
+    int caret = 0, anchor = 0, top_line = 0;
+};
+
+// A place in the text saved with the session: inside the text, and not between the halves of a surrogate pair, since
+// the file may have changed since.
+static uint32_t restored_offset(const TextView &view, int offset)
+{
+    const std::vector<char16_t> &units = view.text.units;
+    uint32_t at = uint32_t(std::clamp(offset, 0, int(units.size())));
+    if (at > 0 && at < units.size() && QChar::isLowSurrogate(units[at]) && QChar::isHighSurrogate(units[at - 1]))
+        at -= 1;
+    return at;
+}
+
+// Opens a tab with its draft's text, or its file's when it has no draft. A tab whose file is gone and had no unsaved
+// changes is left out, since there's nothing in it to keep.
+static void restore_tab(EditorWindow &window, const SessionTab &tab, const QString &name)
+{
+    QFile draft(draft_path(uint32_t(tab.draft_number)));
+    bool has_draft = tab.draft_number > 0 && draft.open(QIODevice::ReadOnly);
+    TextView *view;
+    if (!has_draft) {
+        QString error;
+        view = open_file(window, tab.file_path, error);
+        if (!view)
+            return;
+    } else if (tab.file_path.isEmpty()) {
+        view = add_tab(window, name, QString::fromUtf8(draft.readAll()), QString(), QString());
+    } else {
+        QFileInfo info(tab.file_path);
+        view = add_tab(window, info.fileName(), QString::fromUtf8(draft.readAll()), info.absoluteFilePath(), resolved_path(info));
+        view->file_format = tab.file_format;
+        view->file_stamp = tab.file_stamp;
+    }
+
+    if (tab.mode != Language::Count)
+        set_language_mode(*view, tab.mode);
+    if (has_draft) {
+        if (tab.is_modified)
+            mark_view_modified(*view);
+        view->draft_number = uint32_t(tab.draft_number);
+        view->draft_text_version = view->text_version;
+    }
+
+    set_selection(*view, restored_offset(*view, tab.anchor), restored_offset(*view, tab.caret));
+    set_top_line(*view, uint32_t(std::max(tab.top_line, 0)), 0);
+    if (tab.is_current)
+        window.tabs->setCurrentWidget(view);
+}
+
+// Opens the windows and tabs session.ini lists, each window shown once its tabs are in. Returns the last window, which
+// was the active one, or null when there's no session.
+static EditorWindow *restore_session()
+{
+    QFile file(session_path);
+    if (session_path.isEmpty() || !file.open(QIODevice::ReadOnly))
+        return nullptr;
+    QByteArray bytes = file.readAll();
+
+    EditorWindow *window = nullptr;
+    SessionTab tab;
+    size_t at = 0;
+    std::string_view name, value;
+    while (read_setting_line(byte_view(bytes), at, name, value)) {
+        QString text = QString::fromUtf8(value.data(), qsizetype(value.size()));
+        if (name == "window") {
+            if (window)
+                window->show();
+            window = create_window();
+            window->restoreGeometry(QByteArray::fromHex(text.toLatin1()));
+        } else if (name == "tab") {
+            if (window)
+                restore_tab(*window, tab, text);
+            tab = SessionTab();
+        } else if (name == "file") {
+            tab.file_path = text;
+        } else if (name == "draft") {
+            read_setting_int(value, tab.draft_number);
+        } else if (name == "modified") {
+            read_setting_bool(value, tab.is_modified);
+        } else if (name == "line_ending") {
+            for (int ending = 0; ending < 3; ++ending) {
+                if (value == LINE_ENDING_NAMES[ending])
+                    tab.file_format.newline = LineEnding(ending);
+            }
+        } else if (name == "bom") {
+            read_setting_bool(value, tab.file_format.bom);
+        } else if (name == "file_time") {
+            read_setting_int64(value, tab.file_stamp.write_time);
+        } else if (name == "file_size") {
+            read_setting_int64(value, tab.file_stamp.size);
+        } else if (name == "caret") {
+            read_setting_int(value, tab.caret);
+        } else if (name == "anchor") {
+            read_setting_int(value, tab.anchor);
+        } else if (name == "top_line") {
+            read_setting_int(value, tab.top_line);
+        } else if (name == "current") {
+            read_setting_bool(value, tab.is_current);
+        } else if (name == "language") {
+            for (int language = 0; language < int(Language::Count); ++language) {
+                if (value == language_info(Language(language)).name)
+                    tab.mode = Language(language);
+            }
+        }
+    }
+
+    if (window) {
+        window->show();
+        if (active_view(*window))
+            select_tab(*window, active_view(*window));
+    }
+    return window;
+}
+
+// The Edit menu acts on the output pane, with its own functions, while the pane has focus.
+static void run_edit_menu_command(EditorWindow &window, EditCommand command)
+{
+    QPlainTextEdit *output = qobject_cast<QPlainTextEdit *>(window.focusWidget());
+    if (!output) {
+        if (active_view(window))
+            run_edit_command(*active_view(window), command);
+        return;
+    }
+
+    switch (command) {
+        case EditCommand::Undo: output->undo(); break;
+        case EditCommand::Redo: output->redo(); break;
+        case EditCommand::Cut: output->cut(); break;
+        case EditCommand::Copy: output->copy(); break;
+        case EditCommand::Paste: output->paste(); break;
+        case EditCommand::SelectAll: output->selectAll(); break;
+    }
+}
+
+void EditorWindow::command_chosen(QAction *action)
+{
+    TextView *view = active_view(*this);
+    switch (action->data().toInt()) {
+        case COMMAND_NEW_TAB: new_tab(*this); break;
+        case COMMAND_NEW_WINDOW: new_window(); break;
+        case COMMAND_OPEN: open_files(*this, QFileDialog::getOpenFileNames(this, QStringLiteral("Open Source Files"))); break;
+        case COMMAND_SAVE: save_tab(*this, view, false); break;
+        case COMMAND_SAVE_AS: save_tab(*this, view, true); break;
+        case COMMAND_RUN: run_current_file(*this); break;
+        case COMMAND_SETTINGS: show_settings_window(*this); break;
+        case COMMAND_EXIT: quit_application(*this); break;
+
+        case COMMAND_CLOSE_TAB:
+            if (view)
+                close_tab(*this, view, true);
+            break;
+
+        case COMMAND_UNDO: run_edit_menu_command(*this, EditCommand::Undo); break;
+        case COMMAND_REDO: run_edit_menu_command(*this, EditCommand::Redo); break;
+        case COMMAND_CUT: run_edit_menu_command(*this, EditCommand::Cut); break;
+        case COMMAND_COPY: run_edit_menu_command(*this, EditCommand::Copy); break;
+        case COMMAND_PASTE: run_edit_menu_command(*this, EditCommand::Paste); break;
+        case COMMAND_SELECT_ALL: run_edit_menu_command(*this, EditCommand::SelectAll); break;
+
+        case COMMAND_TOGGLE_COMMENT:
+            if (view) {
+                clear_cursors(*view);
+                toggle_line_comment(*view);
+            }
+            break;
+
+        case COMMAND_CURSOR_ABOVE:
+        case COMMAND_CURSOR_BELOW:
+            if (view && !view->vim_on)
+                add_cursors_vertically(*view, action->data().toInt() == COMMAND_CURSOR_BELOW);
+            break;
+
+        case COMMAND_CURSORS_TO_LINE_ENDS:
+            if (view && !view->vim_on)
+                add_cursors_to_line_ends(*view);
+            break;
+
+        case COMMAND_NEXT_OCCURRENCE:
+        case COMMAND_ALL_OCCURRENCES:
+            if (view && !view->vim_on) {
+                add_occurrences(*view, action->data().toInt() == COMMAND_ALL_OCCURRENCES);
+                ensure_caret_visible(*view);
+            }
+            break;
+
+        case COMMAND_FIND: show_find_bar(*this, false); break;
+        case COMMAND_REPLACE: show_find_bar(*this, true); break;
+        case COMMAND_FIND_NEXT: find_match(*this, false); break;
+        case COMMAND_FIND_PREVIOUS: find_match(*this, true); break;
+        case COMMAND_REPLACE_MATCH: replace_match(*this); break;
+        case COMMAND_CLOSE_FIND: hide_find_bar(*this); break;
+
+        case COMMAND_REPLACE_ALL:
+            if (view && has_find_search(*this))
+                replace_all_matches(*view, find_expression, view_of(replace_field->text()), regular_expression_button->isChecked());
+            break;
+
+        case COMMAND_UNDO_CURSORS:
+            if (view)
+                undo_cursor_change(*view);
+            break;
+
+        case COMMAND_SHOW_COMPLETIONS:
+            if (view) {
+                clear_cursors(*view);
+                view->setFocus(Qt::ShortcutFocusReason);
+                show_completions(*view, 0);
+            }
+            break;
+
+        case COMMAND_ZOOM_IN: zoom(editor_settings.font_size + 1); break;
+        case COMMAND_ZOOM_OUT: zoom(editor_settings.font_size - 1); break;
+        case COMMAND_RESET_ZOOM: zoom(EditorSettings().font_size); break;
+        case COMMAND_OUTPUT: show_output(*this); break;
+
+        // Line numbers and Vim mode are on for every tab or none.
+        case COMMAND_LINE_NUMBERS:
+            editor_settings.show_line_numbers = action->isChecked();
+            show_settings_in_every_window();
+            save_settings();
+            break;
+
+        case COMMAND_VIM_MODE:
+            editor_settings.vim_mode = action->isChecked();
+            show_settings_in_every_window();
+            save_settings();
+            break;
+    }
+}
+
+// A tab coming into view shows its file as it is on disk now.
+void EditorWindow::tab_changed()
+{
+    check_files_on_disk(false);
+    show_active_tab(*this);
+}
+
+void EditorWindow::tab_close_requested(int index)
+{
+    close_tab(*this, static_cast<TextView *>(tabs->widget(index)), true);
+}
+
+void EditorWindow::language_chosen(int row)
+{
+    TextView *view = active_view(*this);
+    if (!view)
+        return;
+
+    set_language_mode(*view, Language(language_picker->itemData(row).toInt()));
+    update_language_picker(*this);
+    view->setFocus();
+}
+
+// A slider moved: the appearance takes every slider's value, and the windows show it a moment later, so dragging
+// doesn't restyle the text at every step.
+void EditorWindow::timerEvent(QTimerEvent *event)
+{
+#ifdef SHOWS_MEMORY
+    if (event->timerId() == memory_timer) {
+        update_memory(*this);
+        return;
+    }
+#endif
+
+    QMainWindow::timerEvent(event);
+}
+
+// Control and the wheel over a tab zoom, a step per notch. A finer wheel adds up to notches, and the sum starts over
+// when the wheel turns without Control.
+bool EditorWindow::eventFilter(QObject *object, QEvent *event)
+{
+    // The find bar keeps to the top right of the editor as the window resizes.
+    if (event->type() == QEvent::Resize && object == tabs)
+        place_find_bar(*this);
+
+    // In the find bar's fields, Return finds the next match, or the one before with Shift, or in the replace field
+    // replaces. Escape closes the bar.
+    if (event->type() == QEvent::KeyPress && find_bar && (object == find_field || object == replace_field)) {
+        QKeyEvent *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Escape) {
+            hide_find_bar(*this);
+            return true;
+        }
+        if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) {
+            if (object == replace_field)
+                replace_match(*this);
+            else
+                find_match(*this, key->modifiers() & Qt::ShiftModifier);
+            return true;
+        }
+    }
+
+    if (event->type() != QEvent::Wheel)
+        return QMainWindow::eventFilter(object, event);
+
+    QWheelEvent *wheel = static_cast<QWheelEvent *>(event);
+    int delta = wheel->angleDelta().y();
+    if (wheel->modifiers() != Qt::ControlModifier || delta == 0) {
+        wheel_zoom = 0;
+        return QMainWindow::eventFilter(object, event);
+    }
+
+    wheel_zoom += delta;
+    int steps = wheel_zoom / 120;
+    wheel_zoom %= 120;
+    if (steps != 0)
+        zoom(editor_settings.font_size + steps);
+    wheel->accept();
+    return true;
+}
+
+// Closing the last window quits, and the session keeps its tabs as they are. Closing a window while others stay
+// open, or quitting without a session, asks about its changed tabs, unless Exit did already.
+void EditorWindow::closeEvent(QCloseEvent *event)
+{
+    bool is_last_window = true;
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        EditorWindow *other = dynamic_cast<EditorWindow *>(widget);
+        if (other && other != this && other->isVisible())
+            is_last_window = false;
+    }
+
+    bool may_close = close_approved || (is_last_window && end_session());
+    if (!may_close && !confirm_close(*this)) {
+        event->ignore();
+        return;
+    }
+
+    if (run_pane)
+        shut_down_run(*run_pane);
+    event->accept();
+}
+
+// The local files a drag carries.
+static QStringList dropped_files(const QMimeData *mime)
+{
+    QStringList paths;
+    for (const QUrl &url : mime->urls()) {
+        QString path = url.toLocalFile();
+        if (!path.isEmpty() && QFileInfo(path).isFile())
+            paths.append(path);
+    }
+
+    return paths;
+}
+
+void EditorWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (dropped_files(event->mimeData()).isEmpty()) {
+        event->ignore();
+        return;
+    }
+
+    dragMoveEvent(event);
+}
+
+// Files dragged in are copied, never moved, so the file manager leaves them where they are.
+void EditorWindow::dragMoveEvent(QDragMoveEvent *event)
+{
+    if (!(event->possibleActions() & Qt::CopyAction)) {
+        event->ignore();
+        return;
+    }
+
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+}
+
+// The files open after the drop is done, so the file manager isn't left waiting on a message about one that can't.
+void EditorWindow::dropEvent(QDropEvent *event)
+{
+    QStringList paths = dropped_files(event->mimeData());
+    if (paths.isEmpty()) {
+        event->ignore();
+        return;
+    }
+
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+    dropped_paths += paths;
+    QTimer::singleShot(0, this, &EditorWindow::open_dropped_files);
+}
+
+void EditorWindow::open_dropped_files()
+{
+    QStringList paths = dropped_paths;
+    dropped_paths.clear();
+    open_files(*this, paths);
+}
+
+// The arrow left of the find bar shows or hides the replace row.
+void EditorWindow::replace_toggled()
+{
+    bool is_shown = replace_toggle->isChecked();
+    replace_toggle->setArrowType(is_shown ? Qt::DownArrow : Qt::RightArrow);
+    replace_field->setVisible(is_shown);
+    replace_buttons->setVisible(is_shown);
+    place_find_bar(*this);
+}
+
+// The query or an option changed: the expression compiles again and is counted again, and the current tab selects the
+// first match from where its selection starts, so a longer query keeps the match in place.
+void EditorWindow::find_query_changed()
+{
+    compile_search_expression(find_expression, view_of(find_field->text()), regular_expression_button->isChecked(),
+                              match_case_button->isChecked(), whole_word_button->isChecked());
+    counted_view = nullptr;
+
+    TextView *view = active_view(*this);
+    if (view && has_find_search(*this))
+        select_match(*view, find_expression, selection_start(*view), false, find_bar_cover(*this, *view));
+    show_find_matches(*this);
+}
+
+// Vim's :w, :wq, :q, :sav, :bn and :bp. They wait for the key that typed them to finish, since closing a tab deletes
+// its view.
+void EditorWindow::run_vim_action()
+{
+    TextView *view = nullptr;
+    for (int index = 0; index < tabs->count() && !view; ++index) {
+        TextView *tab = static_cast<TextView *>(tabs->widget(index));
+        if (tab->vim_action_waiting)
+            view = tab;
+    }
+    if (!view)
+        return;
+
+    view->vim_action_waiting = false;
+    int index = tabs->indexOf(view), count = tabs->count();
+    switch (view->vim_action) {
+        case Vim::Action::Save: save_tab(*this, view, false); break;
+        case Vim::Action::SaveAs: save_tab(*this, view, true); break;
+        case Vim::Action::Close: close_tab(*this, view, !view->vim_action_force); break;
+        case Vim::Action::NextWindow: tabs->setCurrentIndex((index + 1) % count); break;
+        case Vim::Action::PreviousWindow: tabs->setCurrentIndex((index + count - 1) % count); break;
+
+        case Vim::Action::SaveClose:
+            if (save_tab(*this, view, false))
+                close_tab(*this, view, false);
+            break;
+
+        // :w with a name writes a copy there, next to the file.
+        case Vim::Action::WriteCopy: {
+            QString path = QFileInfo(view->file_path).dir().absoluteFilePath(qstring_of(view->vim_action_text));
+            QString error = write_file(*view, path);
+            if (!error.isEmpty())
+                show_warning(*this, QStringLiteral("Could Not Save"), QStringLiteral("%1 — %2").arg(QDir::toNativeSeparators(path), error), QString());
+            break;
+        }
+
+        default:
+            break;
+    }
+}
