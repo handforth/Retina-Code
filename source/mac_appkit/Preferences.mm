@@ -411,9 +411,13 @@ static auto &CustomThemes()
             theme.dark = [dark isKindOfClass:NSNumber.class] && [dark boolValue];
             theme.italicTypes = [italicTypes isKindOfClass:NSNumber.class] && [italicTypes boolValue];
             theme.italicComments = [italicComments isKindOfClass:NSNumber.class] && [italicComments boolValue];
-            theme.contrastingSelectionText = [contrastingSelectionText isKindOfClass:NSNumber.class] &&
-                                              [contrastingSelectionText boolValue];
             theme.blockCaretText = SavedThemeColor(row[@"blockCaretText"], packed);
+
+            // Themes saved before selectionText said only whether selected text contrasts with the selection.
+            if (auto selectionText = SavedThemeColor(row[@"selectionText"], packed))
+                theme.selectionText = *selectionText;
+            else if ([contrastingSelectionText isKindOfClass:NSNumber.class] && [contrastingSelectionText boolValue])
+                theme.selectionText = ContrastingTextColor(theme.selection);
             if (!hasWhitespaceColor)
                 theme.whitespace = DefaultWhitespaceColor(theme.paper, theme.line, theme.selection, theme.lineNumber, theme.dark);
             if (values.count <= inlayColorIndex)
@@ -702,8 +706,8 @@ static void SaveCustomThemes()
             @"italicComments":@(record->palette.italicComments), @"brackets":brackets} mutableCopy];
         if (record->palette.blockCaretText)
             row[@"blockCaretText"] = @(*record->palette.blockCaretText);
-        if (record->palette.contrastingSelectionText)
-            row[@"contrastingSelectionText"] = @YES;
+        if (ColorAlpha(record->palette.selectionText))
+            row[@"selectionText"] = @(record->palette.selectionText);
         [rows addObject:row];
     }
     [NSUserDefaults.standardUserDefaults setObject:rows forKey:customThemesKey];

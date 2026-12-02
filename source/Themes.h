@@ -25,6 +25,13 @@ constexpr int ColorLuma(Col32 color)
     return (54 * ColorRed(color) + 183 * ColorGreen(color) + 19 * ColorBlue(color) + 128) >> 8;
 }
 
+// Black or white, whichever reads better on a background, as selected text or on a caret: black once the
+// background is as light as mid grey, where both contrast with it alike (a relative luminance of 0.179).
+constexpr Col32 ContrastingTextColor(Col32 background)
+{
+    return ColorLuma(background) >= 118 ? rgb(0, 0, 0) : rgb(255, 255, 255);
+}
+
 constexpr Col32 DefaultWhitespaceColor(Col32 paper, Col32 line, Col32 selection,
                                           Col32 lineNumber, bool dark)
 {
@@ -87,7 +94,7 @@ struct Theme {
     Col32 whitespace = DefaultWhitespaceColor(paper, line, selection, lineNumber, dark);
     std::optional<Col32> blockCaretText = {};
     bool italicComments = false;
-    bool contrastingSelectionText = false;
+    Col32 selectionText = rgba(0, 0, 0, 0);    // selected text's color, or transparent to keep the text's own colors
     InlayColors inlay = DefaultInlayColors(paper, ink[size_t(Ink::Text)]);
 };
 
@@ -123,7 +130,7 @@ constexpr Theme XcodeTheme(const char *name, Col32 paper, Col32 line, Col32 sele
     theme.caret = caret;
     theme.whitespace = whitespace;
     theme.blockCaretText = paper;
-    theme.contrastingSelectionText = true;
+    theme.selectionText = ContrastingTextColor(selection);
     return theme;
 }
 
@@ -951,7 +958,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(255, 53, 157), .completionSelectedText = rgb(0, 0, 0),
       .wordMatch = rgb(255, 53, 157), .bracketMatch = rgb(255, 53, 157), .vimFlash = rgb(255, 53, 157),
        .commandCaret = rgb(255, 134, 189)},
-     rgb(255, 255, 255), true, false, {}, rgb(146, 146, 146), rgb(0, 0, 0), true, true},
+     rgb(255, 255, 255), true, false, {}, rgb(146, 146, 146), rgb(0, 0, 0), true, ContrastingTextColor(rgb(255, 53, 157))},
 
     {"Xbox 360 Light", rgb(255, 255, 255), rgb(241, 247, 233), rgb(150, 207, 35),
      rgb(242, 244, 240), rgb(208, 213, 203), rgb(85, 91, 82), rgb(32, 91, 21),
@@ -962,7 +969,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(150, 207, 35), .completionSelectedText = rgb(0, 0, 0),
       .wordMatch = rgb(118, 171, 34), .bracketMatch = rgb(83, 133, 18), .vimFlash = rgb(150, 207, 35),
        .commandCaret = rgb(150, 207, 35)},
-     rgb(0, 0, 0), false, false, {}, rgb(97, 103, 91), rgb(255, 255, 255), false, true},
+     rgb(0, 0, 0), false, false, {}, rgb(97, 103, 91), rgb(255, 255, 255), false, ContrastingTextColor(rgb(150, 207, 35))},
 
     {"Media Molecule Light", rgb(255, 255, 255), rgb(245, 245, 245), rgb(247, 70, 155),
      rgb(243, 243, 243), rgb(215, 215, 215), rgb(86, 86, 86), rgb(173, 0, 93),
@@ -973,7 +980,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(247, 70, 155), .completionSelectedText = rgb(0, 0, 0),
       .wordMatch = rgb(247, 70, 155), .bracketMatch = rgb(173, 0, 93), .vimFlash = rgb(247, 70, 155),
        .commandCaret = rgb(247, 70, 155)},
-     rgb(0, 0, 0), false, false, {}, rgb(85, 85, 85), rgb(255, 255, 255), true, true},
+     rgb(0, 0, 0), false, false, {}, rgb(85, 85, 85), rgb(255, 255, 255), true, ContrastingTextColor(rgb(247, 70, 155))},
 
     {"Media Molecule Dark", rgb(0, 0, 0), rgb(23, 23, 23), rgb(247, 70, 155),
      rgb(13, 13, 13), rgb(48, 48, 48), rgb(157, 157, 157), rgb(255, 114, 182),
@@ -984,7 +991,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(247, 70, 155), .completionSelectedText = rgb(0, 0, 0),
       .wordMatch = rgb(247, 70, 155), .bracketMatch = rgb(247, 70, 155), .vimFlash = rgb(247, 70, 155),
        .commandCaret = rgb(255, 114, 182)},
-     rgb(255, 255, 255), true, false, {}, rgb(146, 146, 146), rgb(0, 0, 0), true, true},
+     rgb(255, 255, 255), true, false, {}, rgb(146, 146, 146), rgb(0, 0, 0), true, ContrastingTextColor(rgb(247, 70, 155))},
 
     // Imported palettes are credited in THEME_CREDITS.txt.
     // GitHub Theme 6.3.5
@@ -1008,7 +1015,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(238, 240, 242), .completionSelectedText = rgb(14, 17, 22),
       .wordMatch = rgb(172, 182, 192), .bracketMatch = rgb(38, 161, 72), .vimFlash = rgb(97, 168, 121),
        .commandCaret = rgb(3, 73, 180)},
-     rgb(3, 73, 180), false, false, {}, rgb(172, 182, 192), rgb(255, 255, 255), false, true},
+     rgb(3, 73, 180), false, false, {}, rgb(172, 182, 192), rgb(255, 255, 255), false, ContrastingTextColor(rgb(14, 17, 22))},
 
     {"GitHub Light Colorblind (Beta)", rgb(255, 255, 255), rgb(244, 246, 248), rgb(206, 225, 248),
      rgb(255, 255, 255), rgb(228, 229, 230), rgb(140, 149, 159), rgb(36, 41, 47),
@@ -1041,7 +1048,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(87, 93, 102), .completionSelectedText = rgb(240, 243, 246),
       .wordMatch = rgb(158, 167, 179), .bracketMatch = rgb(38, 205, 77), .vimFlash = rgb(54, 168, 100),
        .commandCaret = rgb(113, 183, 255)},
-     rgb(113, 183, 255), true, false, {}, rgb(122, 130, 142), rgb(10, 12, 16), false, true},
+     rgb(113, 183, 255), true, false, {}, rgb(122, 130, 142), rgb(10, 12, 16), false, ContrastingTextColor(rgb(255, 255, 255))},
 
     {"GitHub Dark Colorblind (Beta)", rgb(13, 17, 23), rgb(23, 27, 34), rgb(28, 47, 69),
      rgb(13, 17, 23), rgb(36, 40, 47), rgb(110, 118, 129), rgb(201, 209, 217),
@@ -1245,17 +1252,17 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(192, 192, 255), .completionSelectedText = rgb(0, 0, 128),
       .wordMatch = rgb(180, 180, 180), .bracketMatch = rgb(0, 128, 0), .vimFlash = rgb(169, 134, 210),
        .commandCaret = rgb(48, 140, 198)},
-     rgb(0, 0, 0), false, false, {}, rgb(192, 192, 192), rgb(255, 255, 255), false, true},
+     rgb(0, 0, 0), false, false, {}, rgb(192, 192, 192), rgb(255, 255, 255), false, ContrastingTextColor(rgb(48, 140, 198))},
 
     {"Qt Creator Dark", rgb(46, 47, 48), rgb(55, 55, 55), rgb(29, 84, 92),
      rgb(64, 66, 68), rgb(81, 83, 85), rgb(190, 192, 194), rgb(214, 197, 64),
      qtCreatorDarkInk, qtCreatorDarkAccents,
-     rgb(214, 207, 154), true, false, {}, rgb(108, 109, 112), rgb(46, 47, 48), true, true},
+     rgb(214, 207, 154), true, false, {}, rgb(108, 109, 112), rgb(46, 47, 48), true, ContrastingTextColor(rgb(29, 84, 92))},
 
     {"Qt Creator Dark (2024)", rgb(31, 31, 31), rgb(55, 55, 55), rgb(63, 63, 63),
      rgb(38, 38, 38), rgb(54, 54, 54), rgb(174, 174, 174), rgb(30, 201, 116),
      qtCreatorDarkInk, qtCreatorDarkAccents,
-     rgb(214, 207, 154), true, false, {}, rgb(108, 109, 112), rgb(31, 31, 31), true, true},
+     rgb(214, 207, 154), true, false, {}, rgb(108, 109, 112), rgb(31, 31, 31), true, ContrastingTextColor(rgb(63, 63, 63))},
 
     // light-2024.xml inherits Qt Creator's built-in syntax colors from fontsettings.cpp.
     {"Qt Creator Light (2024)", rgb(252, 252, 252), rgb(241, 241, 241), rgb(205, 205, 205),
@@ -1267,7 +1274,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(205, 205, 205), .completionSelectedText = rgb(10, 10, 10),
       .wordMatch = rgb(174, 174, 174), .bracketMatch = rgb(18, 167, 93), .vimFlash = rgb(130, 190, 153),
        .commandCaret = rgb(18, 167, 93)},
-     rgb(10, 10, 10), false, false, {}, rgb(153, 153, 153), rgb(252, 252, 252), false, true},
+     rgb(10, 10, 10), false, false, {}, rgb(153, 153, 153), rgb(252, 252, 252), false, ContrastingTextColor(rgb(205, 205, 205))},
 
     // Chris Kempson's Tomorrow Night variants, using the original full-color palettes.
     {"Tomorrow Night Blue", rgb(0, 36, 81), rgb(0, 52, 110), rgb(0, 63, 142),
@@ -1383,7 +1390,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(51, 51, 51), .completionSelectedText = rgb(160, 160, 255),
       .wordMatch = rgb(170, 170, 170), .bracketMatch = rgb(255, 85, 85), .vimFlash = rgb(135, 76, 150),
        .commandCaret = rgb(170, 170, 170)},
-     rgb(255, 255, 255), true, false, {}, rgb(64, 64, 64), rgb(0, 0, 0), false, true},
+     rgb(255, 255, 255), true, false, {}, rgb(64, 64, 64), rgb(0, 0, 0), false, ContrastingTextColor(rgb(170, 170, 170))},
 
     {"Serial Experiments Lain", rgb(21, 21, 37), rgb(34, 34, 56), rgb(51, 56, 94),
      rgb(25, 25, 43), rgb(47, 48, 77), rgb(130, 135, 167), rgb(137, 245, 215),
@@ -1405,7 +1412,7 @@ inline constexpr Theme themes[] = {
       .completionSelection = rgb(164, 80, 137), .completionSelectedText = rgb(255, 244, 253),
       .wordMatch = rgb(181, 135, 208), .bracketMatch = rgb(153, 219, 216), .vimFlash = rgb(177, 132, 208),
        .commandCaret = rgb(173, 142, 210)},
-     rgb(183, 240, 234), true, false, {}, rgb(136, 149, 163), rgb(0, 0, 0), false, true},
+     rgb(183, 240, 234), true, false, {}, rgb(136, 149, 163), rgb(0, 0, 0), false, ContrastingTextColor(rgb(164, 80, 137))},
 
     // Gruber Darker 0.7, as used in Tsoding's Emacs configuration.
     {"Tsoding (Gruber Darker)", rgb(24, 24, 24), rgb(40, 40, 40), rgb(72, 72, 72),

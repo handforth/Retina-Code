@@ -4055,7 +4055,8 @@ static QList<QTextLayout::FormatRange> line_selections(TextView &view, uint32_t 
     QPalette::ColorGroup group = view.focused ? QPalette::Active : QPalette::Inactive;
     QTextCharFormat selected;
     selected.setBackground(view.palette().brush(group, QPalette::Highlight));
-    selected.setForeground(view.palette().brush(group, QPalette::HighlightedText));
+    if (ColorAlpha(view.theme->selectionText))
+        selected.setForeground(view.palette().brush(group, QPalette::HighlightedText));
     QStyleOption option;
     option.initFrom(view.viewport());
     if (view.style()->styleHint(QStyle::SH_RichText_FullWidthSelection, &option, view.viewport()))
@@ -4138,14 +4139,15 @@ static void paint_text_weight(TextView &view, QPainter &painter, const QPaintEve
             QTextLayout layout(QString(), view.code_font, view.viewport());
             lay_out_line(view, line, layout);
 
-            // Selected text keeps its own color in the extra strokes.
+            // Selected text keeps the theme's selected text color in the extra strokes, when it has one.
             QList<QTextLayout::FormatRange> selections;
             int start = int(line_start(view, line));
             int selected_start = qMax(0, int(selection_start(view)) - start);
             int selected_end = qMin(int(line_text(view.text, line).size()), int(selection_end(view)) - start);
             QPalette::ColorGroup group = view.focused ? QPalette::Active : QPalette::Inactive;
             QTextCharFormat format;
-            format.setForeground(view.palette().brush(group, QPalette::HighlightedText));
+            if (ColorAlpha(view.theme->selectionText))
+                format.setForeground(view.palette().brush(group, QPalette::HighlightedText));
             if (selected_start < selected_end)
                 selections.append({selected_start, selected_end - selected_start, format});
             int line_length = int(line_text(view.text, line).size());
@@ -4363,7 +4365,9 @@ static void apply_colors(TextView &view)
     Col32 text = view.theme->ink[size_t(Ink::Text)];
     colors.setColor(QPalette::Text, editor_color(view, text));
     colors.setColor(QPalette::Highlight, editor_color(view, view.theme->selection));
-    colors.setColor(QPalette::HighlightedText, editor_color(view, text));
+    // Selected text takes the theme's selected text color, or without one keeps its own colors, as in the AppKit editor.
+    Col32 selected_text = ColorAlpha(view.theme->selectionText) ? view.theme->selectionText : text;
+    colors.setColor(QPalette::HighlightedText, editor_color(view, selected_text));
     view.setPalette(colors);
     view.gutter->update();
 }

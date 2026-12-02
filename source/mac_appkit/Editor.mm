@@ -4840,18 +4840,6 @@ static bool PointBetweenHoverRects(NSPoint point, NSRect source, NSRect popup)
     }
 }
 
-static NSColor *ContrastingSelectionColor(Col32 background)
-{
-    auto linear = [](uint8_t channel) {
-        double value = channel / 255.0;
-        return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
-    };
-    double luminance = 0.2126 * linear(ColorRed(background)) +
-                       0.7152 * linear(ColorGreen(background)) + 0.0722 * linear(ColorBlue(background));
-    // At this luminance black and white have the same contrast.
-    return SRGBColor(luminance >= 0.17913 ? rgb(0, 0, 0) : rgb(255, 255, 255));
-}
-
 - (void)applyAppearance
 {
     [self applyAppearanceWithTheme:SelectedTheme()];
@@ -4874,9 +4862,9 @@ static NSColor *ContrastingSelectionColor(Col32 background)
     self.backgroundColor = SRGBColor(theme->paper);
     self.insertionPointColor = SRGBColor(theme->caret.value_or(theme->ink[size_t(Ink::Text)]));
     NSColor *selection = SRGBColor(theme->selection);
-    if (theme->contrastingSelectionText) {
+    if (ColorAlpha(theme->selectionText)) {
         self.selectedTextAttributes = @{NSBackgroundColorAttributeName:selection,
-                                        NSForegroundColorAttributeName:ContrastingSelectionColor(theme->selection)};
+                                        NSForegroundColorAttributeName:SRGBColor(theme->selectionText)};
     } else {
         self.selectedTextAttributes = @{NSBackgroundColorAttributeName:selection};
     }
@@ -5315,7 +5303,7 @@ static NSRect InlayGapRect(CodeLayoutManager *layout, NSTextContainer *container
         NSRectFill(box);
         if (caret.position == NSNotFound) {
             if (!inlayInk)
-                inlayInk = ContrastingSelectionColor(self.theme->caret.value_or(self.theme->ink[size_t(Ink::Text)]));
+                inlayInk = SRGBColor(ContrastingTextColor(self.theme->caret.value_or(self.theme->ink[size_t(Ink::Text)])));
             [self drawInlayHints:box foreground:inlayInk];
         } else if (ink && caret.position < source.length) {
             NSRange characters = [source rangeOfComposedCharacterSequenceAtIndex:caret.position];
@@ -5405,7 +5393,7 @@ static NSRect InlayGapRect(CodeLayoutManager *layout, NSTextContainer *container
         return;
     RenderSettings settings = self.rendering;
     CodeLayoutManager *layout = (CodeLayoutManager *)self.layoutManager;
-    NSColor *selectionColor = self.theme && self.theme->contrastingSelectionText ?
+    NSColor *selectionColor = self.theme && ColorAlpha(self.theme->selectionText) ?
         self.selectedTextAttributes[NSForegroundColorAttributeName] : nil;
     DrawEditorSurface(self, dirty, settings, self.backgroundColor, layout, ^(NSRect rect) {
         [self.backgroundColor setFill];
