@@ -4150,62 +4150,7 @@ static int painted_caret_position(const TextView &view)
     return int(view.caret);
 }
 
-// Strokes the text again on both sides and in place, faintly, to make it look heavier.
-static void paint_text_weight(TextView &view, QPainter &painter, const QPaintEvent &event)
-{
-    painter.setPen(view.palette().text().color());
-    QRegion ink_clip = event.region();
-    if (painted_caret_position(view) >= 0)
-        ink_clip -= caret_rect_at(view, view.caret);
-    painter.setClipRegion(ink_clip);
-
-    // The sideways spread stops growing past 30 so narrow glyphs stay distinct; the rest goes into the glyph edges.
-    qreal extra_weight = qMax(0, view.appearance.stroke - 30) / 70.0;
-    qreal side_opacity = qMin(view.appearance.stroke, 30) / 100.0 + 0.10 * extra_weight;
-    qreal center_opacity = 0.90 * extra_weight;
-    QPointF side(0.5 / view.viewport()->devicePixelRatioF(), 0);
-    QRect dirty = event.rect();
-
-    QPointF offset = content_offset(view);
-    for (uint32_t line = view.top_line; line < line_count(view) && offset.y() <= dirty.bottom(); ++line) {
-        int height = line_block_height(view, line);
-        if (offset.y() + height >= dirty.top() && !composing_on(view, line)) {
-            QTextLayout layout(QString(), view.code_font, view.viewport());
-            lay_out_line(view, line, layout);
-
-            // Selected text keeps the theme's selected text color in the extra strokes, when it has one.
-            QList<QTextLayout::FormatRange> selections;
-            int start = int(line_start(view, line));
-            int selected_start = qMax(0, int(selection_start(view)) - start);
-            int selected_end = qMin(int(line_text(view.text, line).size()), int(selection_end(view)) - start);
-            QPalette::ColorGroup group = view.focused ? QPalette::Active : QPalette::Inactive;
-            QTextCharFormat format;
-            if (ColorAlpha(view.theme->selectionText))
-                format.setForeground(view.palette().brush(group, QPalette::HighlightedText));
-            if (selected_start < selected_end)
-                selections.append({selected_start, selected_end - selected_start, format});
-            int line_length = int(line_text(view.text, line).size());
-            for (size_t index = first_cursor_from(view, uint32_t(start)); index < view.cursors.size() &&
-                 int(cursor_start(view.cursors[index])) < start + line_length; ++index) {
-                const Cursor &cursor = view.cursors[index];
-                int first = qMax(0, int(cursor_start(cursor)) - start), last = qMin(line_length, int(cursor_end(cursor)) - start);
-                if (!cursor.primary && first < last)
-                    selections.append({first, last - first, format});
-            }
-
-            painter.setOpacity(side_opacity);
-            layout.draw(&painter, offset - side, selections, dirty);
-            layout.draw(&painter, offset + side, selections, dirty);
-            if (center_opacity > 0) {
-                painter.setOpacity(center_opacity);
-                layout.draw(&painter, offset, selections, dirty);
-            }
-        }
-        offset.ry() += height;
-    }
-}
-
-// QPlainTextEdit::paintEvent, then the stroke weight and bracket outlines the editor added.
+// QPlainTextEdit::paintEvent, with the stroke weight and bracket outlines the editor added.
 static void paint_text(TextView &view, QPaintEvent *event)
 {
     QPainter painter(view.viewport());
@@ -4228,6 +4173,14 @@ static void paint_text(TextView &view, QPaintEvent *event)
     QColor current_line_color = editor_color(view, view.theme->line);
     std::vector<Vim::Range> vim_selected, matches;
     find_visible_highlights(view, vim_selected, matches);
+
+    // The stroke weight draws the text again, faintly, on both sides and in place, to make it look heavier. The
+    // sideways spread stops growing past 30 so narrow glyphs stay distinct; the rest goes into the glyph edges.
+    qreal extra_weight = qMax(0, view.appearance.stroke - 30) / 70.0;
+    qreal side_opacity = qMin(view.appearance.stroke, 30) / 100.0 + 0.10 * extra_weight;
+    qreal center_opacity = 0.90 * extra_weight;
+    QPointF side(0.5 / pixel_ratio, 0);
+
     for (uint32_t line = view.top_line; line < line_count(view); ++line) {
         // A line not laid out yet is laid out once, both to measure it and to draw it.
         QTextLayout layout(QString(), view.code_font, view.viewport());
@@ -4252,6 +4205,24 @@ static void paint_text(TextView &view, QPaintEvent *event)
             bool caret_as_block = draw_caret && block_caret && caret_position != end;
             QList<QTextLayout::FormatRange> selections = line_selections(view, line, caret_as_block, vim_selected, matches);
             layout.draw(&painter, offset, selections, dirty);
+
+            // The extra strokes use the same ranges, so selected text, Vim's too, and the block caret's character
+            // keep the colors just drawn; only the backgrounds are left out. They go under the carets.
+            if (view.appearance.stroke && !composing_on(view, line)) {
+                QList<QTextLayout::FormatRange> strokes = selections;
+                for (QTextLayout::FormatRange &range : strokes) {
+                    range.format.clearBackground();
+                    range.format.clearProperty(QTextFormat::FullWidthSelection);
+                }
+                painter.setOpacity(side_opacity);
+                layout.draw(&painter, offset - side, strokes, dirty);
+                layout.draw(&painter, offset + side, strokes, dirty);
+                if (center_opacity > 0) {
+                    painter.setOpacity(center_opacity);
+                    layout.draw(&painter, offset, strokes, dirty);
+                }
+                painter.setOpacity(1);
+            }
 
             // Lines don't wrap, so each layout is one line.
             QTextLine text_line = layout.lineAt(0);
@@ -4304,14 +4275,10 @@ static void paint_text(TextView &view, QPaintEvent *event)
             break;
     }
 
-    if (!view.appearance.stroke && view.brackets.mate == typingNotFound)
-        return;
-
-    QPainter extra(view.viewport());
-    if (view.appearance.stroke)
-        paint_text_weight(view, extra, *event);
-    if (view.brackets.mate != typingNotFound)
+    if (view.brackets.mate != typingNotFound) {
+        QPainter extra(view.viewport());
         paint_bracket_match(view, extra, event->region());
+    }
 }
 
 TextViewGutter::TextViewGutter(QWidget *view) : QWidget(view)
