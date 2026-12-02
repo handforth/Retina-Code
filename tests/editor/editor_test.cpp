@@ -2302,7 +2302,11 @@ static int run_window(const char *output_path)
         sliders[0]->setValue(40);
         sliders[3]->setValue(120);
         settings->findChild<QSpinBox *>()->setValue(16);
-        settings->findChildren<QCheckBox *>()[0]->setChecked(false);
+        QList<QCheckBox *> boxes = settings->findChildren<QCheckBox *>();
+        for (QCheckBox *box : boxes) {
+            if (box->text() == QStringLiteral("Show line &numbers"))
+                box->setChecked(false);
+        }
         themes->setCurrentIndex(themes->findText(QStringLiteral("Dracula")));
         let_settings_show();
         record_settings_window(settings);

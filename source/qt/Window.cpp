@@ -117,6 +117,11 @@ struct ApplicationStyle : QProxyStyle {
 
     void drawPrimitive(PrimitiveElement element, const QStyleOption *option, QPainter *painter, const QWidget *widget) const override
     {
+        // A tree's selected row is highlighted across already, and Fusion's focus rectangle around its item would
+        // draw a darker line where the item starts.
+        if (element == PE_FrameFocusRect && qobject_cast<const QTreeView *>(widget))
+            return;
+
         const QTabBar *bar = nullptr;
         if (element == PE_FrameTabBarBase || element == PE_IndicatorTabClose)
             bar = document_tab_bar(widget);
@@ -1394,6 +1399,7 @@ struct SettingsWindow : QDialog {
 
     QComboBox *theme_picker = nullptr;
     QFontComboBox *font_picker = nullptr;
+    QCheckBox *monospaced_box = nullptr;
     QSpinBox *font_size_box = nullptr;
     QDoubleSpinBox *line_height_box = nullptr;
     QSlider *appearance_sliders[APPEARANCE_CONTROL_COUNT] = {};
@@ -1403,11 +1409,9 @@ struct SettingsWindow : QDialog {
     TextView *preview = nullptr;
     QPushButton *apply_button = nullptr;
 
-    // The settings in settings.ini, as the window opened or at the last Apply, and the family the font box showed for
-    // them. The box may not list the font in use, the default one included, and then shows another.
+    // The settings in settings.ini, as the window opened or at the last Apply.
     EditorSettings kept_settings;
     const Theme *kept_theme = nullptr;
-    QString kept_font_family;
 
     // Shows changes in every window a moment after the controls change, so a dragged slider restyles every tab at
     // most once in 40 ms. The preview shows them at once.
@@ -1421,6 +1425,8 @@ struct SettingsWindow : QDialog {
     void page_chosen(QTreeWidgetItem *item);
     void search_changed(const QString &text);
     void controls_changed();
+    void font_chosen();
+    void monospaced_toggled(bool only_monospaced);
     void reset_text_rendering();
     void apply_settings();
 };
@@ -1538,8 +1544,15 @@ static void show_settings_window(EditorWindow &window)
     if (!editor_settings.font_name.empty())
         shown_font.setFamily(QString::fromStdString(editor_settings.font_name));
     font_picker->setCurrentFont(shown_font);
-    settings->kept_font_family = font_picker->currentFont().family();
-    font_form->addRow(QStringLiteral("&Font:"), font_picker);
+    QCheckBox *monospaced_box = new QCheckBox(QStringLiteral("&Monospaced only"));
+    monospaced_box->setChecked(true);
+    monospaced_box->setToolTip(QStringLiteral("List only fonts whose characters are all the same width."));
+    QHBoxLayout *font_row = new QHBoxLayout;
+    font_row->addWidget(font_picker);
+    font_row->addSpacing(12);
+    font_row->addWidget(monospaced_box);
+    font_form->addRow(QStringLiteral("&Font:"), font_row);
+    static_cast<QLabel *>(font_form->labelForField(font_row))->setBuddy(font_picker);
 
     QSpinBox *font_size_box = new QSpinBox;
     font_size_box->setRange(MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
@@ -1661,6 +1674,7 @@ static void show_settings_window(EditorWindow &window)
     settings->page_heading = page_heading;
     settings->theme_picker = theme_picker;
     settings->font_picker = font_picker;
+    settings->monospaced_box = monospaced_box;
     settings->font_size_box = font_size_box;
     settings->line_height_box = line_height_box;
     settings->line_numbers_box = line_numbers_box;
@@ -1673,7 +1687,8 @@ static void show_settings_window(EditorWindow &window)
     QObject::connect(page_tree, &QTreeWidget::currentItemChanged, settings, &SettingsWindow::page_chosen);
     QObject::connect(search, &QLineEdit::textChanged, settings, &SettingsWindow::search_changed);
     QObject::connect(theme_picker, &QComboBox::currentIndexChanged, settings, &SettingsWindow::controls_changed);
-    QObject::connect(font_picker, &QFontComboBox::currentFontChanged, settings, &SettingsWindow::controls_changed);
+    QObject::connect(font_picker, &QFontComboBox::activated, settings, &SettingsWindow::font_chosen);
+    QObject::connect(monospaced_box, &QCheckBox::toggled, settings, &SettingsWindow::monospaced_toggled);
     QObject::connect(font_size_box, &QSpinBox::valueChanged, settings, &SettingsWindow::controls_changed);
     QObject::connect(line_height_box, &QDoubleSpinBox::valueChanged, settings, &SettingsWindow::controls_changed);
     for (QSlider *slider : settings->appearance_sliders)
@@ -1744,18 +1759,31 @@ void SettingsWindow::search_changed(const QString &text)
         page_tree->setCurrentItem(first_found);
 }
 
+// A family chosen in the font box. Only a choice changes the font: when the font in use isn't listed, the box shows
+// another without choosing it.
+void SettingsWindow::font_chosen()
+{
+    QString family = font_picker->currentFont().family();
+    editor_settings.font_name = family == default_code_font().family() ? std::string() : family.toStdString();
+    controls_changed();
+}
+
+// The font box lists monospaced fonts or every font, still showing the font in use when it's listed.
+void SettingsWindow::monospaced_toggled(bool only_monospaced)
+{
+    QFont shown = default_code_font();
+    if (!editor_settings.font_name.empty())
+        shown.setFamily(QString::fromStdString(editor_settings.font_name));
+    font_picker->setFontFilters(only_monospaced ? QFontComboBox::MonospacedFonts : QFontComboBox::AllFonts);
+    font_picker->setCurrentFont(shown);
+}
+
 // The settings become what the controls say, the preview shows them now, and every window a moment later.
 void SettingsWindow::controls_changed()
 {
     int theme = theme_picker->currentData().toInt();
     if (theme >= 0)
         current_theme = &themes[theme];
-    // The font is the kept one until another family is chosen.
-    QString family = font_picker->currentFont().family();
-    if (family == kept_font_family)
-        editor_settings.font_name = kept_settings.font_name;
-    else
-        editor_settings.font_name = family == default_code_font().family() ? std::string() : family.toStdString();
     editor_settings.font_size = font_size_box->value();
     editor_settings.line_height = int(std::lround(line_height_box->value() * 100));
     for (int index = 0; index < APPEARANCE_CONTROL_COUNT; ++index) {
@@ -1810,7 +1838,6 @@ void SettingsWindow::apply_settings()
     save_settings();
     kept_settings = editor_settings;
     kept_theme = current_theme;
-    kept_font_family = font_picker->currentFont().family();
     apply_button->setEnabled(false);
 }
 
