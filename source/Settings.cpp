@@ -83,6 +83,22 @@ void read_settings(const fs::path &path, EditorSettings &settings)
             read_setting_bool(value, settings.show_line_numbers);
         else if (name == "vim_mode")
             read_setting_bool(value, settings.vim_mode);
+        else if (name == "vim_control_keys")
+            settings.vim.control_keys.assign(value);
+        else if (name == "vim_ignore_case")
+            read_setting_bool(value, settings.vim.ignore_case);
+        else if (name == "vim_smart_case")
+            read_setting_bool(value, settings.vim.smart_case);
+        else if (name == "vim_highlight_search")
+            read_setting_bool(value, settings.vim.highlight_search);
+        else if (name == "vim_incremental_search")
+            read_setting_bool(value, settings.vim.incremental_search);
+        else if (name == "vim_system_clipboard")
+            read_setting_bool(value, settings.vim.system_clipboard);
+        else if (name == "vim_flash_yank")
+            read_setting_bool(value, settings.vim.flash_yank);
+        else if (name == "vim_relative_line_numbers")
+            read_setting_bool(value, settings.vim.relative_line_numbers);
         else if (name == "text_stroke")
             read_setting_int(value, settings.text_appearance.stroke);
         else if (name == "text_saturation")
@@ -96,15 +112,23 @@ void read_settings(const fs::path &path, EditorSettings &settings)
 
 bool write_settings(const fs::path &path, const EditorSettings &settings)
 {
-    // Theme and font names are short; a longer one, which no theme or font family has, is cut.
+    // Theme and font names are short; a longer one, which no theme or font family has, is cut, and so is a longer list
+    // of Control keys than Vim has.
     const TextAppearance &text = settings.text_appearance;
-    char bytes[640];
+    const VimSettings &vim = settings.vim;
+    char bytes[1024];
     int length = std::snprintf(bytes, sizeof bytes,
                                "theme = %.100s\nfont = %.100s\nfont_size = %d\nline_height = %d\nshow_line_numbers = %s\n"
-                               "vim_mode = %s\ntext_stroke = %d\ntext_saturation = %d\ntext_brightness = %d\ntext_contrast = %d\n",
+                               "vim_mode = %s\nvim_control_keys = %.30s\nvim_ignore_case = %s\nvim_smart_case = %s\n"
+                               "vim_highlight_search = %s\nvim_incremental_search = %s\nvim_system_clipboard = %s\n"
+                               "vim_flash_yank = %s\nvim_relative_line_numbers = %s\n"
+                               "text_stroke = %d\ntext_saturation = %d\ntext_brightness = %d\ntext_contrast = %d\n",
                                settings.theme_name.c_str(), settings.font_name.c_str(), settings.font_size, settings.line_height,
-                               settings.show_line_numbers ? "true" : "false", settings.vim_mode ? "true" : "false", text.stroke,
-                               text.saturation, text.brightness, text.contrast);
+                               settings.show_line_numbers ? "true" : "false", settings.vim_mode ? "true" : "false",
+                               vim.control_keys.c_str(), vim.ignore_case ? "true" : "false", vim.smart_case ? "true" : "false",
+                               vim.highlight_search ? "true" : "false", vim.incremental_search ? "true" : "false",
+                               vim.system_clipboard ? "true" : "false", vim.flash_yank ? "true" : "false",
+                               vim.relative_line_numbers ? "true" : "false", text.stroke, text.saturation, text.brightness, text.contrast);
 
     // Written beside the file, then renamed over it.
     std::error_code error;

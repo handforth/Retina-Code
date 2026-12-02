@@ -238,6 +238,8 @@ public:
     Vim::Action vim_action;
     std::u16string vim_action_text;
     bool vim_action_force;
+    VimSettings vim_settings;     // the settings Vim follows; its options reach Vim's state only as they change
+    std::optional<TypingPlan> vim_typing_plan;   // the typing rules' plan for the key Vim is inserting, until it's in
     std::vector<Vim::Range> vim_flash_ranges;    // the text a yank flashes while it fades, or empty
     bool vim_flash_lines;                        // whole lines were yanked, so the flash covers whole rows
     QElapsedTimer vim_flash_clock;
@@ -1187,6 +1189,17 @@ static void note_all_line_formats(TextView &view)
         view.line_sizes[line].has_formats = line_has_formats(view, line);
 }
 
+// Typed pairs follow an edit, and any that it touched go.
+static void move_typed_pairs(TextView &view, TypingRange edited, size_t added)
+{
+    size_t kept = 0;
+    for (TypedPair pair : view.typed_pairs) {
+        if (MapTypedRange(pair.opening, edited, added) && MapTypedRange(pair.closing, edited, added))
+            view.typed_pairs[kept++] = pair;
+    }
+    view.typed_pairs.resize(kept);
+}
+
 // What Qt did once an edit finished: QPlainTextDocumentLayout::documentChanged lays out a line edited in place, or
 // forgets the lines a larger change touched, and the editor moves its typed pairs and bracket outlines with the text.
 // Inside an undo group this waits for the group to end, as Qt waited for the edit block.
@@ -1204,14 +1217,11 @@ static void react_to_text_change(TextView &view)
     if (view.vim_on && !view.vim_editing)
         Vim::ForeignEdit(view.vim, {from, from + removed}, added);
 
-    // Typed pairs and bracket positions follow the text, and any that the change touched go.
+    // Typed pairs and bracket positions follow the text, and any that the change touched go. Vim's edits move the
+    // typed pairs one by one as Vim makes them.
     TypingRange edited = {from, removed};
-    size_t kept = 0;
-    for (TypedPair pair : view.typed_pairs) {
-        if (MapTypedRange(pair.opening, edited, added) && MapTypedRange(pair.closing, edited, added))
-            view.typed_pairs[kept++] = pair;
-    }
-    view.typed_pairs.resize(kept);
+    if (!view.vim_editing)
+        move_typed_pairs(view, edited, added);
 
     size_t *bracket_positions[2] = {&view.brackets.at, &view.brackets.mate};
     for (size_t *position : bracket_positions) {
@@ -3037,25 +3047,53 @@ static const Qt::KeyboardModifier VIM_CONTROL = Qt::MetaModifier;
 static const Qt::KeyboardModifier VIM_CONTROL = Qt::ControlModifier;
 #endif
 
-// The Control keys Vim takes from the window's shortcuts. On Windows and Linux the shortcuts that other editors give
-// Control+C, Z, S, N, T and the rest stay the window's; on macOS shortcuts use Command, so Vim takes every one.
-static bool is_vim_control_key(const QKeyEvent &event)
+// The Control keys Vim has: what each does in Vim, and what it does without Vim on Windows and Linux, for the
+// settings window. Multiple cursors are off in Vim mode, so Ctrl+D and Ctrl+U do nothing there without Vim.
+struct VimControlKey {
+    char letter;
+    const char *in_vim;
+    const char *without_vim;
+};
+
+static const int VIM_CONTROL_KEY_COUNT = 15;
+static const VimControlKey VIM_CONTROL_KEYS[VIM_CONTROL_KEY_COUNT] = {
+    {'A', "Add to the number", "Select All"},
+    {'B', "Page up", ""},
+    {'D', "Half a page down", "Nothing in Vim mode"},
+    {'E', "Scroll down a line", ""},
+    {'F', "Page down", "Find"},
+    {'G', "Show the file and line", ""},
+    {'I', "Jump forward", ""},
+    {'O', "Jump back; one command from insert mode", "Open"},
+    {'R', "Redo; a register's text in insert mode", "Run Current File"},
+    {'U', "Half a page up; delete to the line's start in insert mode", "Nothing in Vim mode"},
+    {'V', "Visual block", "Paste"},
+    {'W', "Window commands; delete a word in insert mode", "Close Tab"},
+    {'X', "Subtract from the number", "Cut"},
+    {'Y', "Scroll up a line", "Redo"},
+    {'[', "Escape", ""},
+};
+
+// A Control key Vim takes: one it has that the settings give it. The others go to the window's shortcuts and the
+// editor, as without Vim.
+static bool is_vim_control_key(const TextView &view, const QKeyEvent &event)
 {
     if ((event.modifiers() & (VIM_CONTROL | Qt::AltModifier)) != VIM_CONTROL)
         return false;
     int key = event.key();
-#ifdef Q_OS_MAC
-    return (key >= Qt::Key_A && key <= Qt::Key_Z) || key == Qt::Key_BracketLeft;
-#else
-    switch (key) {
-        case Qt::Key_A: case Qt::Key_B: case Qt::Key_D: case Qt::Key_E: case Qt::Key_F: case Qt::Key_G: case Qt::Key_I:
-        case Qt::Key_O: case Qt::Key_R: case Qt::Key_U: case Qt::Key_V: case Qt::Key_W: case Qt::Key_X: case Qt::Key_Y:
-        case Qt::Key_BracketLeft:
+    char letter = 0;
+    if (key == Qt::Key_BracketLeft)
+        letter = '[';
+    else if (key >= Qt::Key_A && key <= Qt::Key_Z)
+        letter = char('A' + key - Qt::Key_A);
+    if (!letter || view.vim_settings.control_keys.find(letter) == std::string::npos)
+        return false;
+
+    for (const VimControlKey &control : VIM_CONTROL_KEYS) {
+        if (control.letter == letter)
             return true;
-        default:
-            return false;
     }
-#endif
+    return false;
 }
 
 static TextView &vim_view(void *context)
@@ -3108,9 +3146,13 @@ static Vim::Range vim_cluster(void *context, Vim::Offset at)
     return {start + Vim::Offset(first), start + Vim::Offset(last)};
 }
 
+// Each of Vim's edits moves the typed pairs as it's made, so a pair typed earlier in the same key, as when . repeats an
+// insert, is where the next key looks for it.
 static void vim_replace(void *context, Vim::Range range, Vim::Text text)
 {
-    replace_text(vim_view(context).text, uint32_t(range.first), uint32_t(range.size()), text);
+    TextView &view = vim_view(context);
+    move_typed_pairs(view, {range.first, range.size()}, text.size());
+    replace_text(view.text, uint32_t(range.first), uint32_t(range.size()), text);
 }
 
 // Makes the records since Vim's change began one undo step.
@@ -3133,8 +3175,10 @@ static void vim_record_undo(void *context, std::shared_ptr<Vim::Change> change)
 
 static std::optional<Vim::Offset> vim_undo(void *context, bool redo)
 {
+    // Undo and redo don't go through vim_replace, so the typed pairs, which only help typing pass a closer, go.
     TextView &view = vim_view(context);
     close_vim_step(view);
+    view.typed_pairs.clear();
     uint32_t caret = redo ? redo_text_change(view.text) : undo_text_change(view.text);
     view.vim_step = view.text.undo_position;
     if (caret == NO_POSITION)
@@ -3251,7 +3295,7 @@ static void vim_flash(void *context, const std::vector<Vim::Range> &ranges, Vim:
 {
     TextView &view = vim_view(context);
     stop_vim_flash(view);
-    if (ranges.empty())
+    if (ranges.empty() || !view.vim_settings.flash_yank)
         return;
 
     view.vim_flash_ranges = ranges;
@@ -3259,6 +3303,53 @@ static void vim_flash(void *context, const std::vector<Vim::Range> &ranges, Vim:
     view.vim_flash_clock.start();
     view.vim_flash_timer.start(VIM_FLASH_FRAME_MILLISECONDS, &view);
     repaint_vim_flash(view);
+}
+
+// Vim's insert mode types with the editor's typing rules, as without Vim: brackets and quotes pair, Enter indents,
+// Backspace takes out a pair or an indent. The plan waits on the view until Vim has made its edit, and then the pair
+// it typed is remembered, in vim_finish_insert_edit.
+static std::optional<Vim::InsertEdit> vim_plan_insert(void *context, Vim::Key key, Vim::Offset at, unsigned tab_width, unsigned indent_width,
+                                                      bool spaces, bool automatic)
+{
+    TextView &view = vim_view(context);
+    TypingKey typing = TypingKey::Character;
+    char16_t character = 0;
+    if (key == Vim::Key::Enter || key == Vim::Key('\n'))
+        typing = TypingKey::Enter;
+    else if (key == Vim::Key::Backspace)
+        typing = TypingKey::Backspace;
+    else if (key == Vim::Key::Tab)
+        typing = TypingKey::Tab;
+    else if (key == Vim::Key::Backtab)
+        typing = TypingKey::Backtab;
+    else if (uint32_t(key) >= 32 && uint32_t(key) < 0x10000 && MayCompleteCharacter(char16_t(key)))
+        character = char16_t(key);
+    else
+        return std::nullopt;
+
+    Indentation indentation = view.indentation;
+    indentation.tabWidth = tab_width;
+    indentation.width = indent_width;
+    indentation.tabs = !spaces;
+    indentation.automatic = automatic;
+    uint32_t position = uint32_t(at);
+    view.vim_typing_plan = PlanTyping(typing_source(view), view.text.language, typing_context(view, typing, position), indentation,
+                                      view.typed_pairs, {position, 0}, typing, character);
+    if (!view.vim_typing_plan)
+        return std::nullopt;
+
+    const TypingPlan &plan = *view.vim_typing_plan;
+    return Vim::InsertEdit{{plan.range.location, plan.range.end()}, plan.text, plan.selection.location};
+}
+
+static void vim_finish_insert_edit(void *context)
+{
+    TextView &view = vim_view(context);
+    if (!view.vim_typing_plan)
+        return;
+
+    RememberTypedPair(view.typed_pairs, view.vim_typing_plan->pair, view.vim_typing_plan->passedCloser, view.text.units.size());
+    view.vim_typing_plan.reset();
 }
 
 static Vim::Host vim_host(TextView &view)
@@ -3281,6 +3372,8 @@ static Vim::Host vim_host(TextView &view)
     host.scroll = vim_scroll;
     host.action = vim_action;
     host.flash = vim_flash;
+    host.planInsert = vim_plan_insert;
+    host.finishInsertEdit = vim_finish_insert_edit;
     return host;
 }
 
@@ -3342,11 +3435,12 @@ static void end_vim_edit(TextView &view)
 }
 
 // A key ends the last yank's flash, since its ranges may not fit the text after it.
-static void feed_vim(TextView &view, Vim::Key key, std::u16string_view text)
+// A smart key is one insert mode types with the editor's typing rules.
+static void feed_vim(TextView &view, Vim::Key key, std::u16string_view text, bool smart = false)
 {
     stop_vim_flash(view);
     begin_vim_edit(view);
-    Vim::Feed(view.vim, vim_host(view), vim_registers, key, text);
+    Vim::Feed(view.vim, vim_host(view), vim_registers, key, text, smart);
     end_vim_edit(view);
 }
 
@@ -3412,12 +3506,15 @@ static void run_vim_edit_command(TextView &view, EditCommand command)
     }
 }
 
-// Vim's keys for the keys Qt reports. Keys that type text are Key::None here.
-static Vim::Key vim_key(const QKeyEvent &event, bool visual)
+// Vim's keys for the keys Qt reports. Keys that type text are Key::None here, and so are keys with Control or Command
+// other than Vim's Control keys: Ctrl+Backspace, Ctrl+Left and the rest do what they do without Vim.
+static Vim::Key vim_key(const TextView &view, const QKeyEvent &event, bool visual)
 {
     int key = event.key();
-    if (is_vim_control_key(event))
+    if (is_vim_control_key(view, event))
         return key == Qt::Key_BracketLeft ? Vim::Key::Escape : Vim::Key(key - Qt::Key_A + 1);
+    if (event.modifiers() & (Qt::ControlModifier | Qt::MetaModifier))
+        return Vim::Key::None;
 
     bool alt = event.modifiers() & Qt::AltModifier;
     switch (key) {
@@ -3445,7 +3542,9 @@ static void feed_vim_text(TextView &view, std::u16string_view typed)
     const Vim::State &vim = view.vim;
     bool as_text = Vim::IsInsert(vim.mode) || vim.mode == Vim::Mode::Command || vim.mode == Vim::Mode::Confirm ||
                    vim.prefix == Vim::Prefix::Replace || vim.prefix == Vim::Prefix::Find;
-    if (!as_text && typed.size() == 1)
+    if (vim.mode == Vim::Mode::Insert && typed.size() == 1)
+        feed_vim(view, Vim::Key(typed[0]), {}, true);
+    else if (!as_text && typed.size() == 1)
         feed_vim(view, Vim::Key(typed[0]), {});
     else
         feed_vim(view, Vim::Key::Text, typed);
@@ -3459,13 +3558,14 @@ static bool handle_vim_key(TextView &view, QKeyEvent *event)
     static const QKeySequence::StandardKey EDIT_KEYS[] = {QKeySequence::Undo, QKeySequence::Redo, QKeySequence::Cut,
                                                           QKeySequence::Copy, QKeySequence::Paste, QKeySequence::SelectAll};
 
-    Vim::Key key = vim_key(*event, Vim::IsVisual(view.vim.mode));
+    Vim::Key key = vim_key(view, *event, Vim::IsVisual(view.vim.mode));
     if (key != Vim::Key::None) {
         // Shift and an arrow selects from Normal mode, as in the AppKit editor.
         bool arrow = key == Vim::Key::Left || key == Vim::Key::Right || key == Vim::Key::Up || key == Vim::Key::Down;
         if (arrow && view.vim.mode == Vim::Mode::Normal && (event->modifiers() & Qt::ShiftModifier))
             feed_vim(view, Vim::Key('v'), {});
-        feed_vim(view, key, {});
+        bool smart = key == Vim::Key::Enter || key == Vim::Key::Backspace || key == Vim::Key::Tab || key == Vim::Key::Backtab;
+        feed_vim(view, key, {}, smart);
         return true;
     }
 
@@ -3475,15 +3575,45 @@ static bool handle_vim_key(TextView &view, QKeyEvent *event)
             return true;
         }
     }
-    if (event->modifiers() & (Qt::ControlModifier | Qt::MetaModifier))
+    // Ctrl with Alt is AltGr on Windows, which types brackets on many keyboards.
+    Qt::KeyboardModifiers modifiers = event->modifiers();
+    bool alt_graph = (modifiers & (Qt::ControlModifier | Qt::AltModifier)) == (Qt::ControlModifier | Qt::AltModifier);
+    if ((modifiers & (Qt::ControlModifier | Qt::MetaModifier)) && !alt_graph)
         return false;
     if (is_acceptable_input(*event))
         feed_vim_text(view, view_of(event->text()));
     return true;
 }
 
-// Turning Vim mode on starts it with the editor's indentation, and a selection becomes visual mode. Turning it off
-// keeps a visual selection when it's one range.
+// The settings' search options, clipboard and relative line numbers, written into Vim's state.
+static void write_vim_options(TextView &view)
+{
+    const VimSettings &settings = view.vim_settings;
+    view.vim.ignoreCase = settings.ignore_case;
+    view.vim.smartCase = settings.smart_case;
+    view.vim.highlightSearch = settings.highlight_search;
+    view.vim.incrementalSearch = settings.incremental_search;
+    view.vim.useSystemClipboard = settings.system_clipboard;
+    view.vim.relativeNumber = settings.relative_line_numbers;
+}
+
+// The view takes up Vim's settings. The options reach Vim's state only when they change, so :set changes them in
+// between, as in Vim.
+static void apply_vim_settings(TextView &view, const VimSettings &settings)
+{
+    const VimSettings &old = view.vim_settings;
+    bool options_changed = settings.ignore_case != old.ignore_case || settings.smart_case != old.smart_case ||
+                           settings.highlight_search != old.highlight_search || settings.incremental_search != old.incremental_search ||
+                           settings.system_clipboard != old.system_clipboard || settings.relative_line_numbers != old.relative_line_numbers;
+    view.vim_settings = settings;
+    if (options_changed) {
+        write_vim_options(view);
+        view.gutter->update();
+    }
+}
+
+// Turning Vim mode on starts it with the editor's indentation and the settings' options, and a selection becomes visual
+// mode. Turning it off keeps a visual selection when it's one range.
 static void set_vim_mode(TextView &view, bool on)
 {
     if (view.vim_on == on)
@@ -3496,6 +3626,7 @@ static void set_vim_mode(TextView &view, bool on)
         view.vim.tabStop = unsigned(view.indentation.tabWidth);
         view.vim.shiftWidth = unsigned(view.indentation.width);
         view.vim.expandTab = !view.indentation.tabs;
+        write_vim_options(view);
         view.vim_step = view.text.undo_position;
         Vim::MouseSelection(view.vim, vim_host(view), {selection_start(view), selection_end(view)}, view.caret < view.anchor);
         show_vim_state(view);
@@ -4179,7 +4310,11 @@ void TextViewGutter::paintEvent(QPaintEvent *event)
             if (line == active)
                 painter.fillRect(QRectF(0, top, row_width, view.line_sizes[line].height), editor_color(view, view.theme->line));
             if (numbers) {
-                QString number = QString::number(line + 1);
+                // Vim's relative numbers count from the caret's line, which shows its own number.
+                int shown = int(line) + 1;
+                if (view.vim_on && view.vim.relativeNumber && line != active)
+                    shown = line > active ? int(line - active) : int(active - line);
+                QString number = QString::number(shown);
                 painter.setPen(editor_color(view, line == active ? view.theme->activeNumber : view.theme->lineNumber));
                 qreal baseline = top + view.extra_line_height / 2 + metrics.ascent();
                 painter.drawText(QPointF(row_width - 8 - metrics.horizontalAdvance(number), baseline), number);
@@ -4745,7 +4880,7 @@ bool TextView::event(QEvent *event)
     // The editor takes the keys it edits with before the window's shortcuts get them, and Vim takes its Control keys.
     if (event->type() == QEvent::ShortcutOverride) {
         QKeyEvent *key = static_cast<QKeyEvent *>(event);
-        if (QInputControl::isCommonTextEditShortcut(key) || (vim_on && is_vim_control_key(*key)))
+        if (QInputControl::isCommonTextEditShortcut(key) || (vim_on && is_vim_control_key(*this, *key)))
             event->accept();
     }
 
@@ -4781,7 +4916,10 @@ void TextView::scrollContentsBy(int dx, int)
 
 void TextView::keyPressEvent(QKeyEvent *event)
 {
-    if (vim_on) {
+    // Vim takes every key outside insert mode. In insert mode with one cursor its keys go through Vim, which types
+    // with the editor's rules, and the completion list works as without Vim.
+    bool vim_inserting = vim_on && vim.mode == Vim::Mode::Insert && vim.prefix == Vim::Prefix::None && cursors.empty();
+    if (vim_on && !vim_inserting) {
         dismiss_completion(*this);
         sync_vim_to_caret(*this);
         if (handle_vim_key(*this, event))
@@ -4829,10 +4967,17 @@ void TextView::keyPressEvent(QKeyEvent *event)
 
     uint32_t version = text_version;
     editing_completion = word || refine;
-    if (handle_typing_key(*this, *event, modifiers, typed))
+    if (vim_inserting) {
+        sync_vim_to_caret(*this);
+        if (handle_vim_key(*this, event))
+            event->accept();
+        else
+            handle_key(*this, event);
+    } else if (handle_typing_key(*this, *event, modifiers, typed)) {
         event->accept();
-    else
+    } else {
         handle_key(*this, event);
+    }
     editing_completion = false;
 
     if ((word || refine) && version != text_version)

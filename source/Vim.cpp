@@ -1220,12 +1220,15 @@ static std::shared_ptr<const Register> ReadRegister(const State &state, const Ho
         value.text = key == '/' ? state.lastSearch : host.fileName(host.context);
         return value.text.empty() ? nullptr : std::make_shared<Register>(std::move(value));
     }
-    if (key == '+' || key == '*') {
+    // With the system clipboard on, the unnamed register is the clipboard, or the last yank while it has no text.
+    bool unnamed = !key || key == '"';
+    if (key == '+' || key == '*' || (unnamed && state.useSystemClipboard)) {
         if (host.readClipboard) {
             if (auto value = host.readClipboard(host.document))
                 return std::make_shared<Register>(std::move(*value));
         }
-        return {};
+        if (!unnamed)
+            return {};
     }
     if (key == '_')
         return {};
@@ -1302,7 +1305,7 @@ static void WriteRegister(const State &state, const Host &host, Registers &regis
     if (name == '_')
         return;
     std::shared_ptr<const Register> saved;
-    if (name == '+' || name == '*') {
+    if (name == '+' || name == '*' || ((!name || name == '"') && state.useSystemClipboard)) {
         if (host.writeClipboard)
             host.writeClipboard(host.document, value.text);
     } else if (name && name != '"') {

@@ -42,6 +42,7 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolButton>
+#include <QHeaderView>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -689,6 +690,7 @@ static void show_settings_in_view(TextView &view)
     apply_appearance(view, *current_theme, editor_settings.text_appearance);
     apply_font(view, QString::fromStdString(editor_settings.font_name), editor_settings.font_size, editor_settings.line_height);
     set_line_numbers_shown(view, editor_settings.show_line_numbers);
+    apply_vim_settings(view, editor_settings.vim);
     set_vim_mode(view, editor_settings.vim_mode);
 }
 
@@ -1378,12 +1380,35 @@ struct SettingsPage {
     const char *keywords;
 };
 
-static const int SETTINGS_PAGE_COUNT = 4;
+static const int SETTINGS_PAGE_COUNT = 6;
 static const SettingsPage SETTINGS_PAGES[SETTINGS_PAGE_COUNT] = {
     {"Appearance", "Color Theme", "theme color colour scheme dark light"},
     {"Appearance", "Text Rendering", "stroke weight saturation brightness contrast"},
-    {"Editor", "General", "line numbers gutter vim mode keyboard keys"},
-    {"Editor", "Font", "font family typeface size line height spacing"},
+    {"Editor", "General", "line numbers gutter"},
+    {"Editor", "Font", "font family typeface size line height spacing monospaced"},
+    {"Vim", "General", "vim mode search ignore case smart case highlight matches incremental clipboard yank flash relative line numbers"},
+    {"Vim", "Control Keys", "ctrl control keys shortcuts handle"},
+};
+
+// Vim's on-or-off settings, on the Vim page in their groups. Each tip names Vim's own option.
+struct VimOption {
+    const char *group;
+    const char *label;
+    bool VimSettings::*value;
+    const char *tip;
+};
+
+static const int VIM_OPTION_COUNT = 7;
+static const VimOption VIM_OPTIONS[VIM_OPTION_COUNT] = {
+    {"Search", "&Ignore case", &VimSettings::ignore_case, "Searches match capital and small letters alike (ignorecase)."},
+    {"Search", "S&mart case", &VimSettings::smart_case, "With Ignore case, a search with a capital letter in it matches case (smartcase)."},
+    {"Search", "&Highlight matches", &VimSettings::highlight_search, "Every match of the last search shows (hlsearch)."},
+    {"Search", "Search as you &type", &VimSettings::incremental_search, "The next match shows while the search is typed (incsearch)."},
+    {"Editing", "Use the system &clipboard", &VimSettings::system_clipboard,
+     "Yanks, deletes and puts without a register name use the clipboard, as the + register does (clipboard=unnamedplus)."},
+    {"Editing", "&Flash yanked text", &VimSettings::flash_yank, "Yanked text flashes as it's yanked."},
+    {"Display", "&Relative line numbers", &VimSettings::relative_line_numbers,
+     "Line numbers count up and down from the caret's line, which shows its own (relativenumber)."},
 };
 
 // A search field over a tree of the pages by group on the left; the page on the right under its name, with a preview
@@ -1406,6 +1431,8 @@ struct SettingsWindow : QDialog {
     QLabel *appearance_numbers[APPEARANCE_CONTROL_COUNT] = {};
     QCheckBox *line_numbers_box = nullptr;
     QCheckBox *vim_mode_box = nullptr;
+    QCheckBox *vim_option_boxes[VIM_OPTION_COUNT] = {};
+    QTreeWidget *control_key_table = nullptr;
     TextView *preview = nullptr;
     QPushButton *apply_button = nullptr;
 
@@ -1466,6 +1493,8 @@ static void show_settings_window(EditorWindow &window)
     QVBoxLayout *text_page = add_settings_page(pages);
     QVBoxLayout *general_page = add_settings_page(pages);
     QVBoxLayout *font_page = add_settings_page(pages);
+    QVBoxLayout *vim_page = add_settings_page(pages);
+    QVBoxLayout *control_keys_page = add_settings_page(pages);
 
     // Color Theme: light themes then dark ones under headings, each list alphabetical, as AppKit's theme menu lists
     // them. A heading can't be chosen, and the arrow keys pass over it.
@@ -1524,15 +1553,59 @@ static void show_settings_window(EditorWindow &window)
     text_form->addRow(QString(), reset);
     text_page->addStretch(1);
 
-    // General: what shows beside the text, and how keys edit it.
+    // General: what shows beside the text.
     QCheckBox *line_numbers_box = new QCheckBox(QStringLiteral("Show line &numbers"));
     line_numbers_box->setChecked(editor_settings.show_line_numbers);
     add_settings_group(general_page, "Display")->addRow(line_numbers_box);
+    general_page->addStretch(1);
+
+    // Vim: Vim mode, then its options by group.
     QCheckBox *vim_mode_box = new QCheckBox(QStringLiteral("&Vim mode"));
     vim_mode_box->setChecked(editor_settings.vim_mode);
     vim_mode_box->setToolTip(QStringLiteral("Edit with Vim's modes and keys."));
-    add_settings_group(general_page, "Keyboard")->addRow(vim_mode_box);
-    general_page->addStretch(1);
+    add_settings_group(vim_page, "Vim")->addRow(vim_mode_box);
+    QFormLayout *option_form = nullptr;
+    for (int index = 0; index < VIM_OPTION_COUNT; ++index) {
+        const VimOption &option = VIM_OPTIONS[index];
+        if (!index || std::string_view(option.group) != VIM_OPTIONS[index - 1].group)
+            option_form = add_settings_group(vim_page, option.group);
+        QCheckBox *box = new QCheckBox(QString::fromUtf8(option.label));
+        box->setChecked(editor_settings.vim.*option.value);
+        box->setToolTip(QString::fromUtf8(option.tip));
+        option_form->addRow(box);
+        settings->vim_option_boxes[index] = box;
+    }
+    vim_page->addStretch(1);
+
+    // Control Keys: a row for each Control key Vim has, checked when Vim takes it.
+    QLabel *control_keys_note = new QLabel(QStringLiteral("A checked key does what it does in Vim. An unchecked one does what it does "
+                                                          "without Vim, so Ctrl+F finds and Ctrl+W closes the tab."));
+    control_keys_note->setWordWrap(true);
+    control_keys_page->addWidget(control_keys_note);
+    QTreeWidget *control_key_table = new QTreeWidget;
+    control_key_table->setAccessibleName(QStringLiteral("Control keys Vim takes"));
+    control_key_table->setRootIsDecorated(false);
+    control_key_table->setUniformRowHeights(true);
+#ifdef Q_OS_MAC
+    control_key_table->setHeaderLabels({QStringLiteral("Key"), QStringLiteral("In Vim")});
+#else
+    control_key_table->setHeaderLabels({QStringLiteral("Key"), QStringLiteral("In Vim"), QStringLiteral("Without Vim")});
+#endif
+    for (const VimControlKey &control : VIM_CONTROL_KEYS) {
+        QTreeWidgetItem *row = new QTreeWidgetItem(control_key_table);
+        row->setText(0, QStringLiteral("Ctrl+") + QChar(control.letter));
+        row->setText(1, QString::fromLatin1(control.in_vim));
+        row->setText(2, QString::fromLatin1(control.without_vim));
+        row->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+        bool taken = editor_settings.vim.control_keys.find(control.letter) != std::string::npos;
+        row->setCheckState(0, taken ? Qt::Checked : Qt::Unchecked);
+    }
+    control_key_table->resizeColumnToContents(0);
+    control_key_table->setColumnWidth(0, control_key_table->columnWidth(0) + 12);
+    control_key_table->setColumnWidth(1, 300);
+    int rows_height = control_key_table->sizeHintForRow(0) * VIM_CONTROL_KEY_COUNT;
+    control_key_table->setMinimumHeight(rows_height + control_key_table->header()->sizeHint().height() + 2 * control_key_table->frameWidth());
+    control_keys_page->addWidget(control_key_table);
 
     // Font: the monospaced families, then the size and the line height side by side.
     QFormLayout *font_form = add_settings_group(font_page, "Font");
@@ -1679,6 +1752,7 @@ static void show_settings_window(EditorWindow &window)
     settings->line_height_box = line_height_box;
     settings->line_numbers_box = line_numbers_box;
     settings->vim_mode_box = vim_mode_box;
+    settings->control_key_table = control_key_table;
     settings->preview = preview;
     settings->apply_button = buttons->button(QDialogButtonBox::Apply);
     settings->apply_button->setEnabled(false);
@@ -1695,6 +1769,9 @@ static void show_settings_window(EditorWindow &window)
         QObject::connect(slider, &QSlider::valueChanged, settings, &SettingsWindow::controls_changed);
     QObject::connect(line_numbers_box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
     QObject::connect(vim_mode_box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
+    for (QCheckBox *box : settings->vim_option_boxes)
+        QObject::connect(box, &QCheckBox::toggled, settings, &SettingsWindow::controls_changed);
+    QObject::connect(control_key_table, &QTreeWidget::itemChanged, settings, &SettingsWindow::controls_changed);
     QObject::connect(reset, &QPushButton::clicked, settings, &SettingsWindow::reset_text_rendering);
     QObject::connect(buttons, &QDialogButtonBox::accepted, settings, &SettingsWindow::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, settings, &SettingsWindow::reject);
@@ -1720,7 +1797,12 @@ void SettingsWindow::page_chosen(QTreeWidgetItem *item)
     if (item->childCount() > 0)
         return;
 
+    // The page shown takes its own height, and the preview the rest: hidden pages don't count toward the stack's size.
     int index = item->data(0, Qt::UserRole).toInt();
+    for (int page = 0; page < pages->count(); ++page) {
+        QSizePolicy::Policy policy = page == index ? QSizePolicy::Preferred : QSizePolicy::Ignored;
+        pages->widget(page)->setSizePolicy(policy, policy);
+    }
     pages->setCurrentIndex(index);
     page_heading->setText(QString::fromLatin1(SETTINGS_PAGES[index].group) + QStringLiteral("  \u203a  ") +
                           QString::fromLatin1(SETTINGS_PAGES[index].title));
@@ -1793,6 +1875,13 @@ void SettingsWindow::controls_changed()
     }
     editor_settings.show_line_numbers = line_numbers_box->isChecked();
     editor_settings.vim_mode = vim_mode_box->isChecked();
+    for (int index = 0; index < VIM_OPTION_COUNT; ++index)
+        editor_settings.vim.*VIM_OPTIONS[index].value = vim_option_boxes[index]->isChecked();
+    editor_settings.vim.control_keys.clear();
+    for (int row = 0; row < VIM_CONTROL_KEY_COUNT; ++row) {
+        if (control_key_table->topLevelItem(row)->checkState(0) == Qt::Checked)
+            editor_settings.vim.control_keys.push_back(VIM_CONTROL_KEYS[row].letter);
+    }
 
     show_settings_in_view(*preview);
     if (!show_timer)
@@ -1804,6 +1893,9 @@ void SettingsWindow::controls_changed()
                    editor_settings.show_line_numbers != kept_settings.show_line_numbers || editor_settings.vim_mode != kept_settings.vim_mode;
     for (const AppearanceControl &control : APPEARANCE_CONTROLS)
         changed = changed || editor_settings.text_appearance.*control.value != kept_settings.text_appearance.*control.value;
+    for (const VimOption &option : VIM_OPTIONS)
+        changed = changed || editor_settings.vim.*option.value != kept_settings.vim.*option.value;
+    changed = changed || editor_settings.vim.control_keys != kept_settings.vim.control_keys;
     apply_button->setEnabled(changed);
 }
 
@@ -2014,6 +2106,14 @@ static void load_editor_settings()
     current_theme = &find_theme(editor_settings.theme_name);
     editor_settings.font_size = std::clamp(editor_settings.font_size, MINIMUM_FONT_SIZE, MAXIMUM_FONT_SIZE);
     editor_settings.line_height = std::clamp(editor_settings.line_height, MINIMUM_LINE_HEIGHT, MAXIMUM_LINE_HEIGHT);
+
+    // The Control keys go in VIM_CONTROL_KEYS's order, and only ones Vim has, so two lists of the same keys are equal.
+    std::string keys;
+    for (const VimControlKey &control : VIM_CONTROL_KEYS) {
+        if (editor_settings.vim.control_keys.find(control.letter) != std::string::npos)
+            keys.push_back(control.letter);
+    }
+    editor_settings.vim.control_keys = keys;
     for (const AppearanceControl &control : APPEARANCE_CONTROLS) {
         int &value = editor_settings.text_appearance.*control.value;
         value = std::clamp(value, control.minimum, control.maximum);

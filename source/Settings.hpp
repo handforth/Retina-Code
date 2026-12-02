@@ -16,6 +16,23 @@ struct TextAppearance {
     int contrast = 100;
 };
 
+// Vim mode's settings. control_keys are the Control keys Vim takes, as capital letters and '['; the others do what they
+// do without Vim. On macOS the window's shortcuts use Command, so Vim takes every Control key it has.
+struct VimSettings {
+#ifdef __APPLE__
+    std::string control_keys = "ABDEFGIORUVWXY[";
+#else
+    std::string control_keys = "BDEGIU[";
+#endif
+    bool ignore_case = false;
+    bool smart_case = false;
+    bool highlight_search = true;
+    bool incremental_search = true;
+    bool system_clipboard = false;        // yanks and puts without a register name use the system clipboard
+    bool flash_yank = true;
+    bool relative_line_numbers = false;
+};
+
 struct EditorSettings {
     std::string theme_name;               // empty for the frontend's default theme
     std::string font_name;                // the editor font's family, or empty for the frontend's default
@@ -23,6 +40,7 @@ struct EditorSettings {
     int line_height = 100;                // a line's height, in percent of the font's own line spacing
     bool show_line_numbers = true;
     bool vim_mode = false;
+    VimSettings vim;
     TextAppearance text_appearance;
 };
 
