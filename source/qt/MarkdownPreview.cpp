@@ -145,6 +145,9 @@ struct MarkdownPreview final : QAbstractScrollArea {
     QString pressed_link_target;
     uint32_t copied_code_block = NO_MARKDOWN_BLOCK;     // the code block whose copy button shows its check mark
     QBasicTimer copied_timer;
+    bool flashes_copies = true;              // a copy flashes the selection, as the editor's do
+    QElapsedTimer flash_clock;
+    QBasicTimer flash_timer;
 
     // The text part being drawn, and what else the drawing does: a hit test finds what's at hit_point in hit, the last
     // part at or before it in reading order; copying adds the selected text to copied_text.
@@ -700,6 +703,16 @@ static void draw_text_part(MarkdownPreview &preview, QPainter &painter, QPointF 
 
     if (is_selected && to > from) {
         QList<QTextLayout::FormatRange> selections = {{from, to - from, preview.selected_format}};
+
+        // A copy's flash fades out over the selection, as in the editor.
+        if (preview.flash_timer.isActive()) {
+            qreal remaining = qMax(qreal(0), 1 - preview.flash_clock.elapsed() / qreal(FLASH_MILLISECONDS));
+            QColor color = appearance_color(*preview.theme, preview.appearance, preview.theme->accents.vimFlash);
+            color.setAlphaF(float(remaining * remaining * 0.84));
+            QTextCharFormat flash;
+            flash.setBackground(color);
+            selections.append({from, to - from, flash});
+        }
         layout.draw(&painter, origin, selections);
     } else {
         layout.draw(&painter, origin);
@@ -1997,6 +2010,14 @@ static void extend_markdown_selection(MarkdownPreview &preview, const MarkdownHi
 
 void MarkdownPreview::timerEvent(QTimerEvent *event)
 {
+    // A copy's flash fades over a few frames.
+    if (event->timerId() == flash_timer.timerId()) {
+        if (flash_clock.elapsed() >= FLASH_MILLISECONDS)
+            flash_timer.stop();
+        viewport()->update();
+        return;
+    }
+
     // A copy button's check mark goes after a while.
     if (event->timerId() == copied_timer.timerId()) {
         copied_timer.stop();
@@ -2451,6 +2472,11 @@ static void copy_markdown_selection(MarkdownPreview &preview)
 
     // The clipboard shares the string, so the preview keeps none of it.
     QApplication::clipboard()->setText(preview.copied_text);
+    if (preview.flashes_copies) {
+        preview.flash_clock.start();
+        preview.flash_timer.start(FLASH_FRAME_MILLISECONDS, &preview);
+        preview.viewport()->update();
+    }
     preview.copied_text = QString();
 }
 

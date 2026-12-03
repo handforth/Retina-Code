@@ -1143,9 +1143,11 @@ static void show_settings_in_every_window()
         for (TabGroup *group : groups) {
             if (group->currentWidget())
                 show_settings_in_view(*static_cast<TextView *>(group->currentWidget()));
-            if (group->preview)
+            if (group->preview) {
                 apply_markdown_style(group->preview->preview, *current_theme, editor_settings.text_appearance, editor_settings.font_size,
                                      QString::fromStdString(editor_settings.font_name));
+                group->preview->preview.flashes_copies = editor_settings.vim.flash_yank;
+            }
         }
         show_active_tab(*window);
     }
@@ -1935,6 +1937,7 @@ static PreviewPane *make_preview_pane(EditorWindow &window)
     pane->preview.viewport()->installEventFilter(&window);
     apply_markdown_style(pane->preview, *current_theme, editor_settings.text_appearance, editor_settings.font_size,
                          QString::fromStdString(editor_settings.font_name));
+    pane->preview.flashes_copies = editor_settings.vim.flash_yank;
     update_preview_label(*pane);
     return pane;
 }
@@ -2143,7 +2146,7 @@ static const VimOption VIM_OPTIONS[VIM_OPTION_COUNT] = {
     {"Search", "Search as you &type", &VimSettings::incremental_search, "The next match shows while the search is typed (incsearch)."},
     {"Editing", "Use the system &clipboard", &VimSettings::system_clipboard,
      "Yanks, deletes and puts without a register name use the clipboard, as the + register does (clipboard=unnamedplus)."},
-    {"Editing", "&Flash yanked text", &VimSettings::flash_yank, "Yanked text flashes as it's yanked."},
+    {"Editing", "&Flash copied text", &VimSettings::flash_yank, "Copied and yanked text flashes as it's copied, in the editor and the Markdown preview."},
     {"Display", "&Relative line numbers", &VimSettings::relative_line_numbers,
      "Line numbers count up and down from the caret's line, which shows its own (relativenumber)."},
 };

@@ -59,8 +59,8 @@ static const QEvent::Type SEARCH_RESULTS_EVENT = QEvent::Type(QEvent::User + 2);
 static const qreal DOCUMENT_MARGIN = 5;    // the margin the editor gave its QTextDocument
 static const int CARET_WIDTH = 2;    // the line caret, in pixels, as Visual Studio Code draws it
 static const int GUTTER_WIDTH_WITHOUT_NUMBERS = 5;    // padding left of the text when line numbers are off, in pixels
-static const int VIM_FLASH_MILLISECONDS = 180;    // how long a yank's flash takes to fade, as in the AppKit editor
-static const int VIM_FLASH_FRAME_MILLISECONDS = 16;
+static const int FLASH_MILLISECONDS = 180;    // how long a copy's flash takes to fade, as a yank's in the AppKit editor
+static const int FLASH_FRAME_MILLISECONDS = 16;
 static const int LANGUAGE_PREFIX_LENGTH = 512;    // how much of the text language detection reads
 static const int TYPING_ROLE_PROPERTY = QTextFormat::UserProperty + 1;    // the Ink a typing rule sees in a non-code range
 
@@ -269,10 +269,10 @@ public:
     bool vim_action_force;
     VimSettings vim_settings;     // the settings Vim follows; its options reach Vim's state only as they change
     std::optional<TypingPlan> vim_typing_plan;   // the typing rules' plan for the key Vim is inserting, until it's in
-    std::vector<Vim::Range> vim_flash_ranges;    // the text a yank flashes while it fades, or empty
-    bool vim_flash_lines;                        // whole lines were yanked, so the flash covers whole rows
-    QElapsedTimer vim_flash_clock;
-    QBasicTimer vim_flash_timer;
+    std::vector<Vim::Range> flash_ranges;        // the text a copy or a yank flashes while it fades, or empty
+    bool is_flashing_lines;                      // Vim yanked whole lines, so the flash covers whole rows
+    QElapsedTimer flash_clock;
+    QBasicTimer flash_timer;
 
     // Typing rules and brackets.
     std::vector<TypedPair> typed_pairs;
@@ -1248,6 +1248,10 @@ static void publish_cursors(TextView &view);
 static void follow_text_change(TextView &view, TextChange change, bool is_editing_view)
 {
     TextBuffer &text = view.text;
+
+    // An edit ends a copy's flash, whose ranges may not fit the text now. The view is drawn again below.
+    view.flash_ranges.clear();
+    view.flash_timer.stop();
     uint32_t from = change.start, removed = change.old_length, added = change.new_length;
 
     // Vim follows edits it didn't make itself.
@@ -1664,10 +1668,51 @@ static QMimeData *selection_mime_data(TextView &view)
     return data;
 }
 
+// The rows a copy's flash covers. line_selections draws it, fading by the time since the copy.
+static void update_flash_rows(TextView &view)
+{
+    uint32_t length = text_length(view);
+    uint32_t first = line_of_offset(view.text, qMin(view.flash_ranges.front().first, Vim::Offset(length)));
+    uint32_t last = line_of_offset(view.text, qMin(view.flash_ranges.back().last, Vim::Offset(length)));
+    int top_line_y = int(-vertical_offset(view.top_line));
+    int top = top_line_y + int(line_top(view, first));
+    int bottom = top_line_y + int(line_top(view, last)) + line_block_height(view, last);
+    view.viewport()->update(QRect(0, top, view.viewport()->width(), bottom - top).intersected(view.viewport()->rect()));
+}
+
+static void stop_flash(TextView &view)
+{
+    if (view.flash_ranges.empty())
+        return;
+
+    update_flash_rows(view);
+    view.flash_ranges.clear();
+    view.flash_timer.stop();
+}
+
+// Flashes the text just copied or yanked, which the caller put in flash_ranges, in whole rows when Vim yanked lines.
+static void start_flash(TextView &view, bool is_lines)
+{
+    if (view.flash_ranges.empty() || !view.vim_settings.flash_yank) {
+        view.flash_ranges.clear();
+        return;
+    }
+
+    view.is_flashing_lines = is_lines;
+    view.flash_clock.start();
+    view.flash_timer.start(FLASH_FRAME_MILLISECONDS, &view);
+    update_flash_rows(view);
+}
+
 static void copy_selection(TextView &view)
 {
-    if (view.caret != view.anchor)
-        QApplication::clipboard()->setMimeData(selection_mime_data(view));
+    if (view.caret == view.anchor)
+        return;
+
+    QApplication::clipboard()->setMimeData(selection_mime_data(view));
+    stop_flash(view);
+    view.flash_ranges.push_back({selection_start(view), selection_end(view)});
+    start_flash(view, false);
 }
 
 // Pastes the way the editor's other edits work: one undo step that starts at the caret.
@@ -2706,16 +2751,18 @@ static void edit_cursors(TextView &view, TypingKey key, std::u16string_view type
 static void copy_cursors(TextView &view)
 {
     std::u16string copied;
-    bool selected = false;
+    stop_flash(view);
     for (size_t index = 0; index < view.cursors.size(); ++index) {
         uint32_t start = cursor_start(view.cursors[index]), end = cursor_end(view.cursors[index]);
         if (index)
             copied += u'\n';
         copied.append(view.text.units.data() + start, end - start);
-        selected |= start != end;
+        if (start != end)
+            view.flash_ranges.push_back({start, end});
     }
-    if (selected)
+    if (!view.flash_ranges.empty())
         QApplication::clipboard()->setText(qstring_of(copied));
+    start_flash(view, false);
 }
 
 static void paste_at_cursors(TextView &view)
@@ -3379,40 +3426,13 @@ static void vim_action(void *context, Vim::Action action, Vim::Text value, bool 
     notify_window(view, VIEW_VIM_ACTION);
 }
 
-// The rows a yank's flash covers. line_selections draws it, fading by the time since the yank.
-static void repaint_vim_flash(TextView &view)
-{
-    uint32_t length = text_length(view);
-    uint32_t first = line_of_offset(view.text, qMin(view.vim_flash_ranges.front().first, Vim::Offset(length)));
-    uint32_t last = line_of_offset(view.text, qMin(view.vim_flash_ranges.back().last, Vim::Offset(length)));
-    int top_line_y = int(-vertical_offset(view.top_line));
-    int top = top_line_y + int(line_top(view, first));
-    int bottom = top_line_y + int(line_top(view, last)) + line_block_height(view, last);
-    view.viewport()->update(QRect(0, top, view.viewport()->width(), bottom - top).intersected(view.viewport()->rect()));
-}
-
-static void stop_vim_flash(TextView &view)
-{
-    if (view.vim_flash_ranges.empty())
-        return;
-
-    repaint_vim_flash(view);
-    view.vim_flash_ranges.clear();
-    view.vim_flash_timer.stop();
-}
-
+// Vim's yanks flash as copies do.
 static void vim_flash(void *context, const std::vector<Vim::Range> &ranges, Vim::Kind kind)
 {
     TextView &view = vim_view(context);
-    stop_vim_flash(view);
-    if (ranges.empty() || !view.vim_settings.flash_yank)
-        return;
-
-    view.vim_flash_ranges = ranges;
-    view.vim_flash_lines = kind == Vim::Kind::Line;
-    view.vim_flash_clock.start();
-    view.vim_flash_timer.start(VIM_FLASH_FRAME_MILLISECONDS, &view);
-    repaint_vim_flash(view);
+    stop_flash(view);
+    view.flash_ranges = ranges;
+    start_flash(view, kind == Vim::Kind::Line);
 }
 
 // Vim's insert mode types with the editor's typing rules, as without Vim: brackets and quotes pair, Enter indents,
@@ -3548,7 +3568,7 @@ static void end_vim_edit(TextView &view)
 // A smart key is one insert mode types with the editor's typing rules.
 static void feed_vim(TextView &view, Vim::Key key, std::u16string_view text, bool smart = false)
 {
-    stop_vim_flash(view);
+    stop_flash(view);
     begin_vim_edit(view);
     Vim::Feed(view.vim, vim_host(view), vim_registers, key, text, smart);
     end_vim_edit(view);
@@ -4188,17 +4208,18 @@ static QList<QTextLayout::FormatRange> line_selections(TextView &view, uint32_t 
             selections.append({first, last - first, selected});
     }
 
-    // A yank's flash fades out over the yanked text, or over whole rows when it was lines.
-    if (!view.vim_flash_ranges.empty()) {
-        qreal remaining = qMax(qreal(0), 1 - view.vim_flash_clock.elapsed() / qreal(VIM_FLASH_MILLISECONDS));
+    // A copy's flash fades out over the copied text, or over whole rows when Vim yanked lines.
+    if (!view.flash_ranges.empty()) {
+        qreal remaining = qMax(qreal(0), 1 - view.flash_clock.elapsed() / qreal(FLASH_MILLISECONDS));
         QColor color = editor_color(view, view.theme->accents.vimFlash);
         color.setAlphaF(float(remaining * remaining * 0.84));
         QTextCharFormat flash;
         flash.setBackground(color);
-        flash.setProperty(QTextFormat::FullWidthSelection, true);
-        for (Vim::Range range : view.vim_flash_ranges) {
+        if (view.is_flashing_lines)
+            flash.setProperty(QTextFormat::FullWidthSelection, true);
+        for (Vim::Range range : view.flash_ranges) {
             int first = int(range.first) - int(start), last = int(range.last) - int(start);
-            if (view.vim_flash_lines && first < length && (last > 0 || first == 0))
+            if (view.is_flashing_lines && first < length && (last > 0 || first == 0))
                 selections.append({0, length, flash});
             else if (first < length && last > 0 && first < last)
                 selections.append({first, last - first, flash});
@@ -5238,11 +5259,11 @@ void TextView::timerEvent(QTimerEvent *event)
         if (caret != anchor)
             caret_on = caret_on && style()->styleHint(QStyle::SH_BlinkCursorWhenTextSelected);
         repaint_caret(*this);
-    } else if (event->timerId() == vim_flash_timer.timerId()) {
-        if (vim_flash_clock.elapsed() >= VIM_FLASH_MILLISECONDS)
-            stop_vim_flash(*this);
+    } else if (event->timerId() == flash_timer.timerId()) {
+        if (flash_clock.elapsed() >= FLASH_MILLISECONDS)
+            stop_flash(*this);
         else
-            repaint_vim_flash(*this);
+            update_flash_rows(*this);
     } else if (event->timerId() == auto_scroll.timerId()) {
         // The selection follows the mouse, and the view scrolls a step toward it, faster the farther out it is.
         QRect visible = viewport()->rect();
