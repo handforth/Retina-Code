@@ -327,6 +327,7 @@ static const uint32_t VIEW_CARET_MOVED = 1;
 static const uint32_t VIEW_MODIFIED_CHANGED = 2;
 static const uint32_t VIEW_LANGUAGE_CHANGED = 4;
 static const uint32_t VIEW_VIM_ACTION = 8;
+static const uint32_t VIEW_SCROLLED = 16;
 
 // What the Edit menu can do.
 enum class EditCommand : uint8_t { Undo, Redo, Cut, Copy, Paste, SelectAll };
@@ -696,6 +697,7 @@ static void set_top_line(TextView &view, uint32_t line, int dx)
     } else {
         view.top_line = line;
     }
+    notify_window(view, VIEW_SCROLLED);
 }
 
 static void lay_out_again(TextView &view, qreal width)

@@ -55,6 +55,14 @@ struct MarkdownTextBox {
     bool is_keyboard;
 };
 
+// One open container while placing: where its next child goes, and the kind of the last one placed.
+struct MarkdownPlacing {
+    uint32_t block;
+    float next_top;
+    bool has_child;
+    MarkdownBlockKind last_child_kind;
+};
+
 struct MarkdownPreview final : QAbstractScrollArea {
     MarkdownPreview();
     ~MarkdownPreview() override;
@@ -67,10 +75,12 @@ struct MarkdownPreview final : QAbstractScrollArea {
     std::vector<MarkdownPlace> places;
     std::vector<uint32_t> drawn_order;
     std::vector<uint32_t> footnotes;         // the footnote definitions referred to, by number
+    size_t flow_end = 0;                     // where the footnotes start in the drawn order
     float content_height = 0;
     float measured_width = 0;                // the text width leaves are measured at
     bool needs_placing = false;
-    bool is_measuring_view = false;          // while measure_view places blocks, which can scroll
+    bool is_placing_view = false;            // moving its own view as blocks are placed: no pixels move, nor the editor
+    uint32_t caret_line = NO_POSITION;       // the editor caret's line, marked in the margin
     QBasicTimer measure_timer;               // measures the leaves not yet measured, a little at a time
 
     // How it looks: from the theme, the appearance and the editor's font size.
@@ -93,6 +103,12 @@ struct MarkdownPreview final : QAbstractScrollArea {
     std::vector<Token> tokens;
     std::vector<float> column_widths;
     std::vector<char16_t> attribute_value, media_value;
+
+    // Scratch: the blocks and places before an edit, to match the new ones against, and the containers open while
+    // placing.
+    std::vector<MarkdownBlock> old_blocks;
+    std::vector<MarkdownPlace> old_places;
+    std::vector<MarkdownPlacing> placing_stack;
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -961,14 +977,6 @@ static void find_container_insets(const MarkdownPreview &preview, const Markdown
     }
 }
 
-// One open container while placing: where its next child goes, and the kind of the last one placed.
-struct MarkdownPlacing {
-    uint32_t block;
-    float next_top;
-    bool has_child;
-    MarkdownBlockKind last_child_kind;
-};
-
 // Places the blocks from first in the drawn order to end, under an open container on stack. Containers close when a
 // block that isn't theirs comes.
 static float place_run(MarkdownPreview &preview, std::vector<MarkdownPlacing> &stack, size_t first, size_t end)
@@ -1058,7 +1066,8 @@ static void place_blocks(MarkdownPreview &preview)
     }
 
     // The flow ends where the first footnote definition starts in the drawn order.
-    std::vector<MarkdownPlacing> stack;
+    std::vector<MarkdownPlacing> &stack = preview.placing_stack;
+    stack.clear();
     stack.push_back({0, MARKDOWN_PADDING, false, MarkdownBlockKind::Document});
     size_t flow_end = preview.drawn_order.size();
     for (size_t order = 0; order < preview.drawn_order.size(); ++order) {
@@ -1067,6 +1076,7 @@ static void place_blocks(MarkdownPreview &preview)
             break;
         }
     }
+    preview.flow_end = flow_end;
     float bottom = place_run(preview, stack, 1, flow_end);
 
     // The footnotes, below a rule.
@@ -1098,9 +1108,12 @@ static void place_blocks(MarkdownPreview &preview)
 
     document.bottom = bottom;
     preview.content_height = bottom + MARKDOWN_PADDING;
+    bool was_placing = preview.is_placing_view;
+    preview.is_placing_view = true;
     QScrollBar *bar = preview.verticalScrollBar();
     bar->setPageStep(preview.viewport()->height());
     bar->setRange(0, qMax(0, int(std::ceil(preview.content_height)) - preview.viewport()->height()));
+    preview.is_placing_view = was_placing;
 }
 
 // The drawn order: the document's blocks in order, without footnote definitions referred to, which follow by number
@@ -1190,7 +1203,10 @@ static void show_markdown_document(MarkdownPreview &preview, TextDocument *docum
         document->previews.push_back(&preview);
 
     preview.document = document;
+    preview.caret_line = NO_POSITION;
+    preview.is_placing_view = true;
     preview.verticalScrollBar()->setValue(0);
+    preview.is_placing_view = false;
     read_markdown_document(preview);
 }
 
@@ -1199,10 +1215,284 @@ MarkdownPreview::~MarkdownPreview()
     show_markdown_document(*this, nullptr);
 }
 
-// An edit to the document shown: its blocks are read again.
-static void update_markdown_preview(MarkdownPreview &preview, TextChange)
+// The index in the drawn order of the last block starting at or above y.
+static size_t find_drawn_block_at(const MarkdownPreview &preview, float y)
 {
-    read_markdown_document(preview);
+    size_t low = 0, high = preview.drawn_order.size();
+    while (high - low > 1) {
+        size_t middle = (low + high) / 2;
+        if (preview.places[preview.drawn_order[middle]].top <= y)
+            low = middle;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+// A leaf's containers, from its parent up, four bits a kind. They set its width, so a leaf in other containers is
+// measured again.
+static uint64_t container_kinds(const std::vector<MarkdownBlock> &blocks, uint32_t index)
+{
+    uint64_t kinds = 0;
+    for (uint32_t each = blocks[index].parent; each != NO_MARKDOWN_BLOCK; each = blocks[each].parent)
+        kinds = (kinds << 4) | uint64_t(blocks[each].kind);
+    return kinds;
+}
+
+// The next leaf at or after index, or the count when there's none.
+static uint32_t next_leaf(const std::vector<MarkdownBlock> &blocks, uint32_t index)
+{
+    while (index < blocks.size() && !is_leaf(blocks[index].kind))
+        index += 1;
+    return index;
+}
+
+// The last leaf before index, or NO_MARKDOWN_BLOCK.
+static uint32_t previous_leaf(const std::vector<MarkdownBlock> &blocks, uint32_t index)
+{
+    while (index > 0) {
+        index -= 1;
+        if (is_leaf(blocks[index].kind))
+            return index;
+    }
+    return NO_MARKDOWN_BLOCK;
+}
+
+// The index in the drawn order of the last block of the flow starting at or before a source offset.
+static size_t find_drawn_block_at_source(const MarkdownPreview &preview, uint32_t offset)
+{
+    size_t low = 0, high = preview.flow_end;
+    while (high - low > 1) {
+        size_t middle = (low + high) / 2;
+        if (preview.data.blocks[preview.drawn_order[middle]].source_start <= offset)
+            low = middle;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+// An edit to the document shown. Its blocks are read again, and every leaf the edit didn't touch keeps the height it
+// was measured at: leaves match from the front while they end before the edit, and from the back while they start
+// after it, shifted by the edit, with the same kind and containers. Only the new leaves are measured. The block at the
+// top of the view stays where it was on screen, and only what changed is drawn again.
+static void update_markdown_preview(MarkdownPreview &preview, TextChange change)
+{
+    MarkdownData &data = preview.data;
+    if (data.blocks.empty()) {
+        read_markdown_document(preview);
+        return;
+    }
+
+    // Where the view is, as a place in the source: the start of the block at its top, moved by the edit, and how far
+    // into that block the view is.
+    float scroll = float(preview.verticalScrollBar()->value());
+    size_t top_order = find_drawn_block_at(preview, scroll);
+    uint32_t top_block = preview.drawn_order[top_order];
+    float top_offset = scroll - preview.places[top_block].top;
+    uint32_t edit_end = change.start + change.old_length;
+    uint32_t anchor = data.blocks[top_block].source_start;
+    if (anchor >= edit_end)
+        anchor = anchor - change.old_length + change.new_length;
+    else if (anchor > change.start)
+        anchor = change.start;
+    bool is_anchored = top_order < preview.flow_end;
+
+    // The blocks read again. The old ones and their places are kept to match against. A link definition or footnote
+    // coming or going can change any leaf's text, so then nothing matches.
+    size_t old_definitions = data.link_definitions.size();
+    uint32_t old_footnotes = data.footnote_count;
+    std::swap(preview.old_blocks, data.blocks);
+    std::swap(preview.old_places, preview.places);
+    const std::vector<char16_t> &units = preview.document->text.units;
+    parse_markdown_blocks(data, units.data(), uint32_t(units.size()), true);
+    make_drawn_order(preview);
+    preview.places.assign(data.blocks.size(), MarkdownPlace{});
+    const std::vector<MarkdownBlock> &old_blocks = preview.old_blocks, &new_blocks = data.blocks;
+    const std::vector<MarkdownPlace> &old_places = preview.old_places;
+    bool can_match = data.link_definitions.size() == old_definitions && data.footnote_count == old_footnotes;
+
+    // From the front: the same range, ending before the edit.
+    uint32_t old_front = next_leaf(old_blocks, 0), new_front = next_leaf(new_blocks, 0);
+    uint32_t last_front = NO_MARKDOWN_BLOCK;    // the last new leaf matched from the front
+    while (can_match && old_front < old_blocks.size() && new_front < new_blocks.size()) {
+        const MarkdownBlock &before = old_blocks[old_front], &after = new_blocks[new_front];
+        if (before.source_end > change.start || before.kind != after.kind || before.heading_level != after.heading_level ||
+            before.source_start != after.source_start || before.source_end != after.source_end ||
+            container_kinds(old_blocks, old_front) != container_kinds(new_blocks, new_front))
+            break;
+        preview.places[new_front].height = old_places[old_front].height;
+        preview.places[new_front].is_measured = old_places[old_front].is_measured;
+        last_front = new_front;
+        old_front = next_leaf(old_blocks, old_front + 1);
+        new_front = next_leaf(new_blocks, new_front + 1);
+    }
+
+    // From the back: starting after the edit, shifted by it, and not reaching the leaves matched from the front.
+    uint32_t old_back = previous_leaf(old_blocks, uint32_t(old_blocks.size()));
+    uint32_t new_back = previous_leaf(new_blocks, uint32_t(new_blocks.size()));
+    uint32_t first_back = NO_MARKDOWN_BLOCK;    // the first new leaf matched from the back
+    uint32_t first_back_old = NO_MARKDOWN_BLOCK;
+    while (can_match && old_back != NO_MARKDOWN_BLOCK && new_back != NO_MARKDOWN_BLOCK && old_back >= old_front && new_back >= new_front) {
+        const MarkdownBlock &before = old_blocks[old_back], &after = new_blocks[new_back];
+        if (before.source_start < edit_end || before.kind != after.kind || before.heading_level != after.heading_level ||
+            after.source_start != before.source_start - change.old_length + change.new_length ||
+            after.source_end != before.source_end - change.old_length + change.new_length ||
+            container_kinds(old_blocks, old_back) != container_kinds(new_blocks, new_back))
+            break;
+        preview.places[new_back].height = old_places[old_back].height;
+        preview.places[new_back].is_measured = old_places[old_back].is_measured;
+        first_back = new_back;
+        first_back_old = old_back;
+        old_back = previous_leaf(old_blocks, old_back);
+        new_back = previous_leaf(new_blocks, new_back);
+    }
+
+    // The leaves between are new: estimated, placed, then measured at once when there are few, and placed again.
+    uint32_t middle_end = first_back == NO_MARKDOWN_BLOCK ? uint32_t(new_blocks.size()) : first_back;
+    float width = qMax(1.0f, float(preview.viewport()->width()) - 2 * MARKDOWN_PADDING);
+    uint32_t new_leaf_count = 0;
+    for (uint32_t index = new_front; index < middle_end; ++index) {
+        if (is_leaf(new_blocks[index].kind)) {
+            preview.places[index].height = estimate_leaf_height(preview, index, width);
+            new_leaf_count += 1;
+        }
+    }
+    if (!can_match) {
+        for (uint32_t index = 0; index < new_blocks.size(); ++index) {
+            if (is_leaf(new_blocks[index].kind))
+                preview.places[index].height = estimate_leaf_height(preview, index, width);
+        }
+    }
+    bool was_placing = preview.is_placing_view;
+    preview.is_placing_view = true;
+    place_blocks(preview);
+    bool is_measured = can_match && new_leaf_count <= 16;
+    if (is_measured) {
+        bool is_changed = false;
+        for (uint32_t index = new_front; index < middle_end; ++index) {
+            // A leaf that isn't drawn, as in a footnote nothing refers to, has no width.
+            MarkdownPlace &place = preview.places[index];
+            if (!is_leaf(new_blocks[index].kind) || place.width == 0)
+                continue;
+            float height = lay_out_leaf(preview, index, place.width, nullptr, QPointF(), 0, 0);
+            is_changed = is_changed || height != place.height;
+            place.height = height;
+            place.is_measured = true;
+        }
+        if (is_changed)
+            place_blocks(preview);
+    }
+    preview.measure_timer.start(0, &preview);
+
+    // The view keeps the block at its top where it was.
+    if (is_anchored) {
+        uint32_t anchor_block = preview.drawn_order[find_drawn_block_at_source(preview, anchor)];
+        preview.verticalScrollBar()->setValue(int(std::round(preview.places[anchor_block].top + top_offset)));
+    }
+    preview.is_placing_view = was_placing;
+
+    // What to draw again: everything when anything above the edit moved, or the new leaves weren't measured. If not,
+    // from the last unchanged leaf above the edit to the first one below it, or to the bottom when that one moved.
+    float new_scroll = float(preview.verticalScrollBar()->value());
+    bool is_moved_above = !is_measured || new_scroll != scroll;
+    uint32_t old_index = next_leaf(old_blocks, 0), new_index = next_leaf(new_blocks, 0);
+    while (!is_moved_above && last_front != NO_MARKDOWN_BLOCK && new_index <= last_front) {
+        is_moved_above = old_places[old_index].top != preview.places[new_index].top;
+        old_index = next_leaf(old_blocks, old_index + 1);
+        new_index = next_leaf(new_blocks, new_index + 1);
+    }
+    if (is_moved_above) {
+        preview.viewport()->update();
+        return;
+    }
+    float dirty_top = last_front == NO_MARKDOWN_BLOCK ? 0 : preview.places[last_front].bottom;
+    float dirty_bottom = new_scroll + float(preview.viewport()->height());
+    if (first_back != NO_MARKDOWN_BLOCK && preview.places[first_back].top == old_places[first_back_old].top)
+        dirty_bottom = qMin(dirty_bottom, preview.places[first_back].top);
+    int top = int(std::floor(dirty_top - new_scroll)), bottom = int(std::ceil(dirty_bottom - new_scroll));
+    if (bottom > top)
+        preview.viewport()->update(QRect(0, top, preview.viewport()->width(), bottom - top));
+}
+
+//
+// The editor beside the preview: scrolling to the same text, and the caret's line.
+//
+
+// The index in the drawn order of the block of the flow holding a source line: the last to start at or before it,
+// which is the deepest when a container and its first child start on the same line.
+static size_t find_drawn_block_at_line(const MarkdownPreview &preview, uint32_t line)
+{
+    size_t low = 0, high = preview.flow_end;
+    while (high - low > 1) {
+        size_t middle = (low + high) / 2;
+        if (preview.data.blocks[preview.drawn_order[middle]].first_line <= line)
+            low = middle;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+// The y in the preview where a source line is: as far down its block as the line is through the block's lines, or
+// the block's bottom for a line after it.
+static float markdown_y_for_line(const MarkdownPreview &preview, uint32_t line)
+{
+    if (preview.flow_end == 0)
+        return 0;
+    uint32_t index = preview.drawn_order[find_drawn_block_at_line(preview, line)];
+    const MarkdownBlock &block = preview.data.blocks[index];
+    const MarkdownPlace &place = preview.places[index];
+    if (line > block.last_line)
+        return place.bottom;
+    float fraction = float(line - block.first_line) / float(block.last_line - block.first_line + 1);
+    return place.top + fraction * (place.bottom - place.top);
+}
+
+// The source line at a y in the preview: the other way.
+static uint32_t markdown_line_at_y(const MarkdownPreview &preview, float y)
+{
+    if (preview.flow_end == 0)
+        return 0;
+    size_t order = qMin(find_drawn_block_at(preview, y), preview.flow_end - 1);
+    const MarkdownBlock &block = preview.data.blocks[preview.drawn_order[order]];
+    const MarkdownPlace &place = preview.places[preview.drawn_order[order]];
+    if (y >= place.bottom)
+        return block.last_line + 1;
+    float height = place.bottom - place.top;
+    uint32_t lines = block.last_line - block.first_line + 1;
+    uint32_t line = height > 0 ? block.first_line + uint32_t(qMax(0.0f, y - place.top) / height * float(lines)) : block.first_line;
+    return qMin(line, block.last_line);
+}
+
+// The mark beside the leaf holding the caret's line: a bar in the left margin, as tall as the leaf. Empty when the
+// line is between blocks.
+static QRect caret_mark_rect(const MarkdownPreview &preview)
+{
+    if (preview.caret_line == NO_POSITION || preview.flow_end == 0)
+        return QRect();
+    uint32_t index = preview.drawn_order[find_drawn_block_at_line(preview, preview.caret_line)];
+    const MarkdownBlock &block = preview.data.blocks[index];
+    if (!is_leaf(block.kind) || preview.caret_line > block.last_line)
+        return QRect();
+    const MarkdownPlace &place = preview.places[index];
+    float scroll = float(preview.verticalScrollBar()->value());
+    int top = int(std::floor(place.top - scroll)), bottom = int(std::ceil(place.bottom - scroll));
+    return QRect(int(MARKDOWN_PADDING / 2) - 1, top, 2, bottom - top);
+}
+
+// Marks the editor caret's line, drawing again only where the mark was and where it goes.
+static void set_markdown_caret_line(MarkdownPreview &preview, uint32_t line)
+{
+    if (line == preview.caret_line)
+        return;
+    QRect before = caret_mark_rect(preview);
+    preview.caret_line = line;
+    QRect after = caret_mark_rect(preview);
+    if (before != after) {
+        preview.viewport()->update(before);
+        preview.viewport()->update(after);
+    }
 }
 
 // Measures the leaves in view that aren't, then places the blocks again, keeping the first block in view where it was
@@ -1228,20 +1518,6 @@ static bool measure_leaves(MarkdownPreview &preview, size_t first, size_t end, u
     return is_changed;
 }
 
-// The index in the drawn order of the last block starting at or above y.
-static size_t find_drawn_block_at(const MarkdownPreview &preview, float y)
-{
-    size_t low = 0, high = preview.drawn_order.size();
-    while (high - low > 1) {
-        size_t middle = (low + high) / 2;
-        if (preview.places[preview.drawn_order[middle]].top <= y)
-            low = middle;
-        else
-            high = middle;
-    }
-    return low;
-}
-
 // Places the blocks again, keeping the block at the top of the view where it was on screen, so heights changing above
 // it don't move what's being read.
 static void place_blocks_keeping_view(MarkdownPreview &preview)
@@ -1249,9 +1525,12 @@ static void place_blocks_keeping_view(MarkdownPreview &preview)
     float scroll = float(preview.verticalScrollBar()->value());
     uint32_t anchor = preview.drawn_order.empty() ? 0 : preview.drawn_order[find_drawn_block_at(preview, scroll)];
     float offset = scroll - preview.places[anchor].top;
+    bool was_placing = preview.is_placing_view;
+    preview.is_placing_view = true;
     place_blocks(preview);
     if (scroll > 0)
         preview.verticalScrollBar()->setValue(int(std::round(preview.places[anchor].top + offset)));
+    preview.is_placing_view = was_placing;
 }
 
 void MarkdownPreview::timerEvent(QTimerEvent *event)
@@ -1303,7 +1582,8 @@ static bool measure_view(MarkdownPreview &preview)
 {
     if (preview.drawn_order.empty())
         return false;
-    preview.is_measuring_view = true;
+    bool was_placing = preview.is_placing_view;
+    preview.is_placing_view = true;
     bool is_moved = false;
     float view_height = float(preview.viewport()->height());
     for (int round = 0; round < 4; ++round) {
@@ -1315,7 +1595,7 @@ static bool measure_view(MarkdownPreview &preview)
         place_blocks_keeping_view(preview);
         is_moved = true;
     }
-    preview.is_measuring_view = false;
+    preview.is_placing_view = was_placing;
     return is_moved;
 }
 
@@ -1323,7 +1603,7 @@ static bool measure_view(MarkdownPreview &preview)
 // moved any block, everything is drawn again.
 void MarkdownPreview::scrollContentsBy(int, int dy)
 {
-    if (is_measuring_view || needs_placing || measure_view(*this)) {
+    if (is_placing_view || needs_placing || measure_view(*this)) {
         viewport()->update();
         return;
     }
@@ -1512,4 +1792,8 @@ void MarkdownPreview::paintEvent(QPaintEvent *event)
         painter.setPen(text_color);
         lay_out_leaf(*this, index, place.width, &painter, QPointF(place.left, place.top - scroll), draw_top, draw_bottom);
     }
+
+    QRect mark = caret_mark_rect(*this);
+    if (mark.intersects(event->rect()))
+        painter.fillRect(mark, muted_color);
 }

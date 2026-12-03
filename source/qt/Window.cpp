@@ -401,6 +401,7 @@ struct PreviewPane : QTabWidget {
     TabGroup *followed_group = nullptr;
 
     void close_requested();
+    void preview_scrolled(int value);
 };
 
 // A splitter between groups, whose divider is a hairline in a band wide enough to grab. Double-clicking a divider
@@ -931,6 +932,7 @@ static void show_active_tab(EditorWindow &window)
 }
 
 static void follow_group(PreviewPane &pane);
+static void show_view_in_preview(PreviewPane &pane, TextView &view, uint32_t changes);
 
 // What a tab's view reports: the status bar follows the caret, the tab's label shows whether the text is saved, and
 // the language picker shows the language detected.
@@ -945,8 +947,12 @@ static void view_changed(void *context, TextView &view, uint32_t changes)
         update_tab_label(view);
     if ((changes & VIEW_LANGUAGE_CHANGED) && &view == active_view(window))
         update_language_picker(window);
-    if ((changes & VIEW_LANGUAGE_CHANGED) && group_of(&view)->preview && group_of(&view)->currentWidget() == &view)
-        follow_group(*group_of(&view)->preview);
+    PreviewPane *pane = group_of(&view)->preview;
+    if (pane && group_of(&view)->currentWidget() == &view) {
+        if (changes & VIEW_LANGUAGE_CHANGED)
+            follow_group(*pane);
+        show_view_in_preview(*pane, view, changes);
+    }
     if (changes & VIEW_VIM_ACTION)
         QTimer::singleShot(0, &window, &EditorWindow::run_vim_action);
 }
@@ -1009,7 +1015,44 @@ static void update_document_labels(TextDocument &document)
         update_preview_label(*pane_of(preview));
 }
 
-// A preview shows its group's current tab when that's Markdown, and keeps the last one when it isn't.
+// One side of a preview and its tab moving the other, which mustn't move the first back.
+static bool is_syncing_scroll;
+
+// The tab its preview follows, when it shows the preview's document, or null.
+static TextView *previewed_view(const PreviewPane &pane)
+{
+    TextView *view = static_cast<TextView *>(pane.followed_group->currentWidget());
+    return view && &view->document == pane.preview.document ? view : nullptr;
+}
+
+// A preview shows the text at the top of its tab's view, and marks the caret's line.
+static void show_view_in_preview(PreviewPane &pane, TextView &view, uint32_t changes)
+{
+    if (&view.document != pane.preview.document)
+        return;
+    if ((changes & VIEW_SCROLLED) && !is_syncing_scroll) {
+        is_syncing_scroll = true;
+        float y = markdown_y_for_line(pane.preview, view.top_line) - MARKDOWN_PADDING;
+        pane.preview.verticalScrollBar()->setValue(int(std::round(y)));
+        is_syncing_scroll = false;
+    }
+    if (changes & VIEW_CARET_MOVED)
+        set_markdown_caret_line(pane.preview, line_of_offset(view.text, view.caret));
+}
+
+// Scrolling the preview scrolls its tab to the same text, unless the preview moved itself as it placed blocks.
+void PreviewPane::preview_scrolled(int value)
+{
+    TextView *view = previewed_view(*this);
+    if (!view || is_syncing_scroll || preview.is_placing_view)
+        return;
+    is_syncing_scroll = true;
+    set_top_line(*view, markdown_line_at_y(preview, float(value) + MARKDOWN_PADDING), 0);
+    is_syncing_scroll = false;
+}
+
+// A preview shows its group's current tab when that's Markdown, at the tab's place, and keeps the last one when it
+// isn't.
 static void follow_group(PreviewPane &pane)
 {
     TextView *view = static_cast<TextView *>(pane.followed_group->currentWidget());
@@ -1017,6 +1060,7 @@ static void follow_group(PreviewPane &pane)
         return;
     show_markdown_document(pane.preview, &view->document);
     update_preview_label(pane);
+    show_view_in_preview(pane, *view, VIEW_SCROLLED | VIEW_CARET_MOVED);
 }
 
 // The group the menus, status bar and find bar work on. Its current tab's highlight shows.
@@ -1851,8 +1895,9 @@ static void remove_group(EditorWindow &window, TabGroup *group)
     }
 }
 
-// A preview pane, not yet following a group, in the editor's settings.
-static PreviewPane *make_preview_pane()
+// A preview pane, not yet following a group, in the editor's settings. The window hears its double-clicks and Control
+// with the wheel.
+static PreviewPane *make_preview_pane(EditorWindow &window)
 {
     PreviewPane *pane = new PreviewPane;
     pane->setDocumentMode(true);
@@ -1860,6 +1905,8 @@ static PreviewPane *make_preview_pane()
     pane->setElideMode(Qt::ElideMiddle);
     pane->addTab(&pane->preview, QString());
     QObject::connect(pane, &QTabWidget::tabCloseRequested, pane, &PreviewPane::close_requested);
+    QObject::connect(pane->preview.verticalScrollBar(), &QScrollBar::valueChanged, pane, &PreviewPane::preview_scrolled);
+    pane->preview.viewport()->installEventFilter(&window);
     apply_markdown_style(pane->preview, *current_theme, editor_settings.text_appearance, editor_settings.font_size,
                          QString::fromStdString(editor_settings.font_name));
     update_preview_label(*pane);
@@ -1881,7 +1928,7 @@ static void toggle_markdown_preview(EditorWindow &window)
     if (!view || view->document.text.language != Language::Markdown)
         return;
 
-    PreviewPane *pane = make_preview_pane();
+    PreviewPane *pane = make_preview_pane(window);
     put_beside_leaf(group, pane, Qt::Horizontal, true);
     link_preview(*pane, *group);
     select_tab(window, view);
@@ -3131,7 +3178,7 @@ static EditorWindow *restore_session()
             if (value == "active")
                 active = window->active_group;
         } else if (name == "preview" && window) {
-            RestoredPreview restored = {make_preview_pane(), -1};
+            RestoredPreview restored = {make_preview_pane(*window), -1};
             read_setting_int(value, restored.group_number);
             (splitters.empty() ? window->root_splitter : splitters.back().splitter)->addWidget(restored.pane);
             previews.push_back(restored);
@@ -3724,6 +3771,19 @@ bool EditorWindow::eventFilter(QObject *object, QEvent *event)
                 replace_match(*this);
             else
                 find_match(*this, key->modifiers() & Qt::ShiftModifier);
+            return true;
+        }
+    }
+
+    // A double-click in a preview puts the caret at the start of the line there, in the tab it follows, with focus.
+    if (event->type() == QEvent::MouseButtonDblClick) {
+        MarkdownPreview *preview = dynamic_cast<MarkdownPreview *>(object->parent());
+        TextView *view = preview ? previewed_view(*pane_of(preview)) : nullptr;
+        if (view) {
+            float y = float(static_cast<QMouseEvent *>(event)->position().y()) + float(preview->verticalScrollBar()->value());
+            uint32_t line = qMin(markdown_line_at_y(*preview, y), line_count(*view) - 1);
+            set_selection(*view, line_start(*view, line), line_start(*view, line));
+            select_tab(*this, view);
             return true;
         }
     }
