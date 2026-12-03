@@ -1032,7 +1032,7 @@ static void show_view_in_preview(PreviewPane &pane, TextView &view, uint32_t cha
         return;
     if ((changes & VIEW_SCROLLED) && !is_syncing_scroll) {
         is_syncing_scroll = true;
-        float y = markdown_y_for_line(pane.preview, view.top_line) - MARKDOWN_PADDING;
+        float y = markdown_y_for_line(pane.preview, view.top_line) - css_pixels(pane.preview, MARKDOWN_TOP_PADDING);
         pane.preview.verticalScrollBar()->setValue(int(std::round(y)));
         is_syncing_scroll = false;
     }
@@ -1047,7 +1047,7 @@ void PreviewPane::preview_scrolled(int value)
     if (!view || is_syncing_scroll || preview.is_placing_view)
         return;
     is_syncing_scroll = true;
-    set_top_line(*view, markdown_line_at_y(preview, float(value) + MARKDOWN_PADDING), 0);
+    set_top_line(*view, markdown_line_at_y(preview, float(value) + css_pixels(preview, MARKDOWN_TOP_PADDING)), 0);
     is_syncing_scroll = false;
 }
 
@@ -1861,6 +1861,32 @@ static void close_preview(EditorWindow &window, PreviewPane &pane)
     pane.followed_group->preview = nullptr;
     show_markdown_document(pane.preview, nullptr);
     remove_leaf(window, &pane);
+}
+
+// A link in a preview to a file: a path relative to the folder of the document it shows, opened in the group the
+// preview follows. A fragment L12 puts the caret at the start of line 12; another names a heading in the Markdown file,
+// which the preview then shows.
+static void open_markdown_file_link(MarkdownPreview &preview, const QString &path, const QString &fragment)
+{
+    PreviewPane *pane = pane_of(&preview);
+    if (!preview.document || path.isEmpty() || (preview.document->file_path.isEmpty() && QDir::isRelativePath(path)))
+        return;
+    QString folder = QFileInfo(preview.document->file_path).absolutePath();
+    EditorWindow &window = window_of(pane);
+    set_active_group(window, pane->followed_group);
+    open_files(window, QStringList{QDir(folder).absoluteFilePath(path)});
+
+    TextView *view = active_view(window);
+    bool is_number = false;
+    uint32_t line = fragment.startsWith(u'L') ? fragment.mid(1).toUInt(&is_number) : 0;
+    if (!view || fragment.isEmpty())
+        return;
+    if (is_number && line > 0) {
+        uint32_t start = line_start(*view, qMin(line, line_count(*view)) - 1);
+        set_selection(*view, start, start);
+    } else if (pane->preview.document == &view->document) {
+        scroll_to_markdown_anchor(pane->preview, QUrl::fromPercentEncoding(fragment.toUtf8()));
+    }
 }
 
 static void link_preview(PreviewPane &pane, TabGroup &group)
@@ -3271,8 +3297,11 @@ void EditorWindow::command_chosen(QAction *action)
         case COMMAND_EXIT: quit_application(*this); break;
 
         // Close Tab in an empty group closes the group, unless it's the window's only one.
+        // In a preview with focus, it closes the preview.
         case COMMAND_CLOSE_TAB:
-            if (view)
+            if (dynamic_cast<MarkdownPreview *>(focusWidget()))
+                pane_of(static_cast<MarkdownPreview *>(focusWidget()))->close_requested();
+            else if (view)
                 close_tab(*this, view, true);
             else if (!is_last_group(*this))
                 remove_group(*this, active_group);
@@ -3781,16 +3810,16 @@ bool EditorWindow::eventFilter(QObject *object, QEvent *event)
         }
     }
 
-    // A double-click in a preview puts the caret at the start of the line there, in the tab it follows, with focus.
+    // A double click in a preview, but on a link, puts the caret at the start of the line there, in the tab it follows,
+    // with focus, as VS Code does. The preview still gets it, and selects the word.
     if (event->type() == QEvent::MouseButtonDblClick) {
         MarkdownPreview *preview = dynamic_cast<MarkdownPreview *>(object->parent());
         TextView *view = preview ? previewed_view(*pane_of(preview)) : nullptr;
-        if (view) {
+        if (view && preview->hover.link_part == UINT64_MAX) {
             float y = float(static_cast<QMouseEvent *>(event)->position().y()) + float(preview->verticalScrollBar()->value());
             uint32_t line = qMin(markdown_line_at_y(*preview, y), line_count(*view) - 1);
             set_selection(*view, line_start(*view, line), line_start(*view, line));
             select_tab(*this, view);
-            return true;
         }
     }
 

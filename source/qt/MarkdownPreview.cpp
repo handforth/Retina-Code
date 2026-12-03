@@ -5,23 +5,36 @@
 
 #include "../Markdown.hpp"
 
-// GitHub's Markdown style, in ems of the body text where GitHub uses em.
-static const float MARKDOWN_PADDING = 26;                // around the document, in pixels, as Visual Studio Code's preview
-static const float MARKDOWN_LINE_HEIGHT = 1.6f;          // body text's line height
-static const float MARKDOWN_CODE_LINE_HEIGHT = 1.45f;
-static const float MARKDOWN_CODE_SIZE = 0.85f;           // code's size
-static const float MARKDOWN_BLOCK_GAP = 1.0f;            // below paragraphs, lists, quotes, code and tables
-static const float MARKDOWN_HEADING_GAP = 1.5f;          // above headings, and around thematic breaks
-static const float MARKDOWN_TIGHT_ITEM_GAP = 0.25f;      // between a tight list's items
-static const float MARKDOWN_LIST_INDENT = 2.0f;
-static const float MARKDOWN_QUOTE_BAR = 0.25f;
-static const float MARKDOWN_QUOTE_INDENT = 1.25f;        // the bar and the space after it
-static const float MARKDOWN_CODE_PADDING = 1.0f;
-static const float MARKDOWN_CELL_PADDING_X = 0.8125f;    // 13 px at 16
-static const float MARKDOWN_CELL_PADDING_Y = 0.375f;     // 6 px at 16
-static const float MARKDOWN_HEADING_SIZES[6] = {2.0f, 1.5f, 1.25f, 1.0f, 0.875f, 0.85f};
+#include <QDesktopServices>
+
+// Visual Studio Code's Markdown preview style, from its markdown.css and its webviews' default style, in its CSS
+// pixels: they're for 14 px text, and grow with the preview's font size as a browser's zoom grows them.
+static const float MARKDOWN_SIDE_PADDING = 52;           // html's and body's 26 px each
+static const float MARKDOWN_TOP_PADDING = 14;            // body's 1em
+static const float MARKDOWN_LINE_HEIGHT = 22;
+static const float MARKDOWN_CODE_LINE_HEIGHT = 1.357f;   // in ems of the code font, which is the body text's size
+static const float MARKDOWN_PARAGRAPH_MARGIN = 16;       // below paragraphs and headings
+static const float MARKDOWN_HEADING_MARGIN = 24;         // above headings but the first level's
+static const float MARKDOWN_LIST_MARGIN = 9.8f;          // 0.7em below lists, tables, and paragraphs in loose lists' items
+static const float MARKDOWN_CODE_MARGIN = 14;            // 1em below code blocks
+static const float MARKDOWN_RULE_MARGIN = 7;             // 0.5em around thematic breaks
+static const float MARKDOWN_LIST_INDENT = 40;
+static const float MARKDOWN_QUOTE_BAR = 5;
+static const float MARKDOWN_QUOTE_LEFT = 15;             // the bar and 10 px of padding
+static const float MARKDOWN_QUOTE_RIGHT = 16;
+static const float MARKDOWN_CODE_PADDING = 17;           // 16 px inside a 1 px border
+static const float MARKDOWN_INLINE_CODE_PADDING = 3;     // beside inline code and keys, inside their box; 1 px above and below
+static const float MARKDOWN_CELL_PADDING_X = 10;
+static const float MARKDOWN_CELL_PADDING_Y = 5;
+static const float MARKDOWN_HEADING_SIZES[6] = {2.0f, 1.5f, 1.25f, 1.0f, 0.875f, 0.85f};    // in ems
 static const float MARKDOWN_HEADING_LINE_HEIGHT = 1.25f;
+static const float MARKDOWN_LINE_BAR_OFFSET = 12;        // the bar left of a block under the mouse or holding the caret's line
+static const float MARKDOWN_ITEM_LINE_BAR_OFFSET = 30;   // a list item's
+static const float MARKDOWN_LINE_BAR_WIDTH = 3;
+static const float MARKDOWN_COPY_BUTTON_SIZE = 28;       // a code block's copy button, 8 px in from its top right corner
+static const float MARKDOWN_COPY_BUTTON_INSET = 8;
 static const uint32_t MARKDOWN_MEASURE_MILLISECONDS = 4;    // how long each idle step measures leaves for
+static const int MARKDOWN_COPIED_MILLISECONDS = 2000;       // how long a copy button shows its check mark
 
 // Where a block goes: its top and bottom in the preview, and its left edge and width, a container spanning its
 // children. A leaf's own height, without the gaps around it, is measured once it's laid out at the preview's width,
@@ -55,12 +68,13 @@ struct MarkdownTextBox {
     bool is_keyboard;
 };
 
-// One open container while placing: where its next child goes, and the kind of the last one placed.
+// One open container while placing: where its next child goes, and the margin below the last one placed, its own
+// collapsed with the margins of the last blocks inside it.
 struct MarkdownPlacing {
     uint32_t block;
     float next_top;
     bool has_child;
-    MarkdownBlockKind last_child_kind;
+    float margin_below;
 };
 
 // A place in the preview's text: a part of a leaf's text, and a character in it. A part is a heading's or paragraph's
@@ -74,6 +88,22 @@ struct MarkdownTextPlace {
 // What drawing a leaf's text parts does besides drawing them: nothing, find the character at a point, or copy the
 // selected text.
 enum class MarkdownTextPass : uint8_t { Draw, HitTest, Copy };
+
+// What a hit test finds at a point: the place in the text nearest it, whether the point is on the text itself, the word
+// and the part holding that place, and the link the point is on, its part UINT64_MAX when there's none.
+struct MarkdownHit {
+    MarkdownTextPlace place;
+    float part_top;                          // the top of the part taken, which a part in a later row replaces
+    bool is_over_text;
+    int word_start, word_end;
+    int part_length;
+    uint64_t link_part;
+    int link_start, link_length;
+};
+
+// What a press of the left button selects, and a drag after it adds: characters, words after a double click, or whole
+// parts after a triple click.
+enum class MarkdownSelectionUnit : uint8_t { Character, Word, Part };
 
 struct MarkdownPreview final : QAbstractScrollArea {
     MarkdownPreview();
@@ -95,17 +125,34 @@ struct MarkdownPreview final : QAbstractScrollArea {
     uint32_t caret_line = NO_POSITION;       // the editor caret's line, marked in the margin
     QBasicTimer measure_timer;               // measures the leaves not yet measured, a little at a time
 
-    // The text selected, from where the left button was pressed to where the mouse is. Equal ends select nothing.
+    // The text selected, from where the left button was pressed to where the mouse is. Equal ends select nothing. The
+    // unit's first word or part, which a double or triple click selected, stays selected while dragging.
     MarkdownTextPlace selection_anchor = {}, selection_end = {};
     bool is_selecting = false;               // the left button is held down, moving the selection's end
+    MarkdownSelectionUnit selection_unit = MarkdownSelectionUnit::Character;
+    MarkdownTextPlace unit_start = {}, unit_end = {};
+    ulong double_click_time = 0;             // a press soon after a double click, near it, is a triple click
+    QPointF double_click_point;
+    QBasicTimer drag_scroll_timer;           // scrolls while a drag is above or below the view
 
-    // The text part being drawn, and what else the drawing does: a hit test finds the place at hit_point, the last part
-    // at or before it in reading order; copying adds the selected text to copied_text.
+    // The mouse, while it's over the viewport: the deepest block whose box holds it, which VS Code marks with a bar
+    // beside it and beside the blocks around it, and what a hit test found under it. The link the left button went
+    // down on is followed when the button comes up without a drag.
+    QPointF mouse_point;
+    bool is_mouse_over = false;
+    uint32_t hovered_block = NO_MARKDOWN_BLOCK;
+    MarkdownHit hover = {};
+    QString pressed_link_target;
+    uint32_t copied_code_block = NO_MARKDOWN_BLOCK;     // the code block whose copy button shows its check mark
+    QBasicTimer copied_timer;
+
+    // The text part being drawn, and what else the drawing does: a hit test finds what's at hit_point in hit, the last
+    // part at or before it in reading order; copying adds the selected text to copied_text.
     uint64_t drawn_part = 0;
     MarkdownTextPass text_pass = MarkdownTextPass::Draw;
     QPointF hit_point;
-    MarkdownTextPlace hit_place = {};
-    float hit_part_top = 0;
+    MarkdownHit hit = {};
+    QString hit_link_target;
     QString copied_text;
     uint64_t last_copied_part = 0;
     float last_copied_top = 0;
@@ -116,6 +163,7 @@ struct MarkdownPreview final : QAbstractScrollArea {
     float font_size = 14;                    // the body text's, in pixels
     QFont body_font, code_font;
     QColor paper_color, text_color, muted_color, border_color, code_background_color, link_color;
+    QColor code_border_color, inline_code_color, quote_bar_color, header_border_color;
     QTextCharFormat selected_format;         // the theme's selection colors
     float no_break_space_width = 0;          // the body font's, which images and padding widen
 
@@ -144,8 +192,12 @@ protected:
     void timerEvent(QTimerEvent *event) override;
     void scrollContentsBy(int dx, int dy) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    bool viewportEvent(QEvent *event) override;
 };
 
 MarkdownPreview::MarkdownPreview()
@@ -153,8 +205,8 @@ MarkdownPreview::MarkdownPreview()
     setFrameStyle(QFrame::NoFrame);
     setFocusPolicy(Qt::StrongFocus);
     viewport()->setAttribute(Qt::WA_OpaquePaintEvent);    // every pixel is drawn, so a scroll can move them
-    viewport()->setCursor(Qt::IBeamCursor);
-    verticalScrollBar()->setSingleStep(20);
+    viewport()->setMouseTracking(true);
+    verticalScrollBar()->setSingleStep(40);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 }
 
@@ -163,14 +215,26 @@ static float em(const MarkdownPreview &preview, float ems)
     return preview.font_size * ems;
 }
 
+// VS Code's CSS pixels at the preview's font size.
+static float css_pixels(const MarkdownPreview &preview, float pixels)
+{
+    return pixels * preview.font_size / 14;
+}
+
 static float body_line_height(const MarkdownPreview &preview)
 {
-    return std::round(preview.font_size * MARKDOWN_LINE_HEIGHT);
+    return std::round(css_pixels(preview, MARKDOWN_LINE_HEIGHT));
 }
 
 static float code_line_height(const MarkdownPreview &preview)
 {
-    return std::round(preview.font_size * MARKDOWN_CODE_SIZE * MARKDOWN_CODE_LINE_HEIGHT);
+    return std::round(preview.font_size * MARKDOWN_CODE_LINE_HEIGHT);
+}
+
+// The width of the document's text, between the side padding.
+static float markdown_text_width(const MarkdownPreview &preview)
+{
+    return qMax(1.0f, float(preview.viewport()->width()) - 2 * css_pixels(preview, MARKDOWN_SIDE_PADDING));
 }
 
 static QFont heading_font(const MarkdownPreview &preview, uint32_t level)
@@ -194,15 +258,16 @@ static QColor alert_color(const MarkdownPreview &preview, MarkdownAlert alert)
 }
 
 // The preview takes the editor's theme, appearance and font size. Its text is the interface's font at 7/6 of the
-// editor's size, 14 px at the default 12, and its code the editor's font, the family named or the editor's default
-// when the name is empty. Both ask for vertical hinting, which draws them with DirectWrite, as the editor's text is,
-// color emoji included.
+// editor's size, 14 px at the default 12, and its code the editor's font at the same size, the family named or the
+// editor's default when the name is empty. Both ask for vertical hinting, which draws them with DirectWrite, as the
+// editor's text is, color emoji included. The colors are VS Code's Dark Modern ones, as blends of the theme's paper
+// and text: code blocks' background and border, inline code's background, quotes' bar, and tables' header rule.
 static void apply_markdown_style(MarkdownPreview &preview, const Theme &theme, const TextAppearance &appearance, int editor_font_size,
                                  const QString &code_family)
 {
     float size = std::round(editor_font_size * 7.0f / 6.0f);
     QFont code = editor_code_font(code_family);
-    code.setPixelSize(int(std::round(size * MARKDOWN_CODE_SIZE)));
+    code.setPixelSize(int(size));
     bool is_resized = size != preview.font_size || code != preview.code_font;
     preview.theme = &theme;
     preview.appearance = appearance;
@@ -219,6 +284,10 @@ static void apply_markdown_style(MarkdownPreview &preview, const Theme &theme, c
     preview.muted_color = appearance_color(theme, appearance, BlendColor(paper, ink, 62));
     preview.border_color = appearance_color(theme, appearance, BlendColor(paper, ink, 18));
     preview.code_background_color = appearance_color(theme, appearance, BlendColor(paper, ink, 7));
+    preview.code_border_color = appearance_color(theme, appearance, BlendColor(paper, ink, 10));
+    preview.inline_code_color = appearance_color(theme, appearance, BlendColor(paper, ink, 17));
+    preview.quote_bar_color = appearance_color(theme, appearance, BlendColor(paper, ink, 38));
+    preview.header_border_color = appearance_color(theme, appearance, BlendColor(paper, ink, 69));
     preview.link_color = alert_color(preview, MarkdownAlert::Note);    // GitHub's link blue
     preview.selected_format = QTextCharFormat();
     preview.selected_format.setBackground(appearance_color(theme, appearance, theme.selection));
@@ -299,7 +368,7 @@ static void add_display_text(MarkdownPreview &preview, const MarkdownDisplayStat
         return;
     uint32_t style = display_style(state) | extra_style | (state.link_depth > 0 ? DISPLAY_LINK : 0);
     bool is_boxed = (style & (DISPLAY_CODE | DISPLAY_KEYBOARD)) != 0;
-    float box_padding = em(preview, 0.4f * MARKDOWN_CODE_SIZE);
+    float box_padding = css_pixels(preview, MARKDOWN_INLINE_CODE_PADDING);
     if (is_boxed)
         add_display_spacer(preview, box_padding);
     int start = int(preview.display_text.size());
@@ -597,16 +666,26 @@ static bool is_text_place_before(MarkdownTextPlace first, MarkdownTextPlace seco
     return first.part < second.part || (first.part == second.part && first.character < second.character);
 }
 
-// A text part of the leaf being drawn, laid out in preview.layout, drawn at origin with its selected characters. A hit
-// test takes it when it starts at or before the point, in a row below the part taken last or left of the point; copying
-// adds its selected text, after a tab when it's in the same row as the part before, a line break when it's in the same
-// leaf, and a blank line when it isn't.
+// What a double click selects a run of: a word's letters, digits and underscores (1), or spaces (2). Any other
+// character (0) is selected alone.
+static int word_character_class(QChar character)
+{
+    if (character.isLetterOrNumber() || character.isMark() || character == u'_')
+        return 1;
+    return character.isSpace() ? 2 : 0;
+}
+
+// A text part of the leaf being drawn, laid out in preview.layout, drawn at origin with its selected characters and the
+// hovered link underlined. A hit test takes it when it starts at or before the point, in a row below the part taken
+// last or left of the point; copying adds its selected text, after a tab when it's in the same row as the part before,
+// a line break when it's in the same leaf, and a blank line when it isn't.
 static void draw_text_part(MarkdownPreview &preview, QPainter &painter, QPointF origin)
 {
     QTextLayout &layout = preview.layout;
     uint64_t part = preview.drawn_part;
     preview.drawn_part += 1;
-    int length = int(layout.text().size());
+    const QString text = layout.text();
+    int length = int(text.size());
 
     // The selected characters: all of them in a part between the selection's ends, from or to the end's character in
     // a part holding one.
@@ -626,9 +705,26 @@ static void draw_text_part(MarkdownPreview &preview, QPainter &painter, QPointF 
         layout.draw(&painter, origin);
     }
 
+    // The hovered link's underline, in pieces where it wraps, a pixel and a half below the baseline.
+    const MarkdownHit &hover = preview.hover;
+    if (preview.text_pass == MarkdownTextPass::Draw && part == hover.link_part) {
+        QTextLine first = layout.lineForTextPosition(hover.link_start);
+        QTextLine last = layout.lineForTextPosition(hover.link_start + hover.link_length - 1);
+        for (int number = first.lineNumber(); first.isValid() && last.isValid() && number <= last.lineNumber(); ++number) {
+            QTextLine line = layout.lineAt(number);
+            float left = float(number == first.lineNumber() ? line.cursorToX(hover.link_start) : line.x());
+            float right = float(number == last.lineNumber() ? line.cursorToX(hover.link_start + hover.link_length) : line.x() + line.naturalTextWidth());
+            float y = float(origin.y() + line.y() + line.ascent()) + 1.5f;
+            painter.fillRect(QRectF(origin.x() + left, std::floor(y), right - left, 1), preview.link_color);
+        }
+    }
+
+    // A hit test: the line at the point, the place between characters nearest it, the run of word characters around
+    // the character it's on, and the link that character is in when the point is on the line's text.
     if (preview.text_pass == MarkdownTextPass::HitTest) {
         QPointF point = preview.hit_point - origin;
-        bool is_new_row = float(origin.y()) > preview.hit_part_top;
+        MarkdownHit &hit = preview.hit;
+        bool is_new_row = float(origin.y()) > hit.part_top;
         if (point.y() >= 0 && (is_new_row || point.x() >= 0)) {
             int line_number = 0;
             for (int number = 1; number < layout.lineCount(); ++number) {
@@ -636,8 +732,35 @@ static void draw_text_part(MarkdownPreview &preview, QPainter &painter, QPointF 
                     line_number = number;
             }
             QTextLine line = layout.lineAt(line_number);
-            preview.hit_place = {part, line.isValid() ? line.xToCursor(point.x()) : 0};
-            preview.hit_part_top = float(origin.y());
+            hit.place = {part, line.isValid() ? line.xToCursor(point.x()) : 0};
+            hit.part_top = float(origin.y());
+            hit.part_length = length;
+            hit.is_over_text = line.isValid() && point.x() >= line.x() && point.x() < line.x() + line.naturalTextWidth() &&
+                               point.y() >= line.y() && point.y() < line.y() + line.height();
+
+            int under = line.isValid() ? line.xToCursor(point.x(), QTextLine::CursorOnCharacter) : 0;
+            under = qBound(0, under, qMax(0, length - 1));
+            hit.word_start = hit.word_end = under;
+            if (length > 0) {
+                int word_class = word_character_class(text[under]);
+                hit.word_end = under + 1;
+                while (word_class && hit.word_start > 0 && word_character_class(text[hit.word_start - 1]) == word_class)
+                    hit.word_start -= 1;
+                while (word_class && hit.word_end < length && word_character_class(text[hit.word_end]) == word_class)
+                    hit.word_end += 1;
+            }
+
+            hit.link_part = UINT64_MAX;
+            for (const MarkdownTextLink &link : preview.display_links) {
+                if (!hit.is_over_text || under < link.start || under >= link.start + link.length)
+                    continue;
+                hit.link_part = part;
+                hit.link_start = link.start;
+                hit.link_length = link.length;
+                const MarkdownLinkTarget &target = preview.inline_data.links[link.link];
+                const char16_t *destination = preview.inline_data.link_text.data() + target.destination_start;
+                preview.hit_link_target.setUnicode(reinterpret_cast<const QChar *>(destination), qsizetype(target.destination_length));
+            }
         }
     }
 
@@ -702,16 +825,16 @@ static float lay_out_display_text(MarkdownPreview &preview, const QFont &font, f
     if (!painter)
         return y;
 
-    // Inline code and keys: a box behind each, in pieces where the text wraps, as tall as the code font and a little
-    // more. A key's box has a border.
+    // Inline code and keys: a box behind each, in pieces where the text wraps, as tall as the code font and a pixel
+    // more above and below. A key's box has a border.
     if (!preview.display_boxes.empty()) {
         QFontMetricsF code_metrics(preview.code_font);
-        float padding = em(preview, 0.2f * MARKDOWN_CODE_SIZE);
+        float padding = css_pixels(preview, 1);
         float box_ascent = float(code_metrics.ascent()) + padding;
         float box_height = float(code_metrics.ascent() + code_metrics.descent()) + 2 * padding;
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
-        painter->setBrush(preview.code_background_color);
+        painter->setBrush(preview.inline_code_color);
         for (const MarkdownTextBox &box : preview.display_boxes) {
             QTextLine first = layout.lineForTextPosition(box.start);
             QTextLine last = layout.lineForTextPosition(box.start + box.length - 1);
@@ -766,9 +889,9 @@ static float lay_out_text_leaf(MarkdownPreview &preview, uint32_t block, float w
         float line_height = std::round(float(font.pixelSize()) * MARKDOWN_HEADING_LINE_HEIGHT);
         float height = lay_out_display_text(preview, font, line_height, width, Qt::AlignLeft, painter, origin);
 
-        // h1 and h2 have a rule under them, below a little padding.
+        // h1 and h2 have a rule under them, below 0.3em of their own size.
         if (leaf.heading_level <= 2) {
-            height += em(preview, 0.3f);
+            height += 0.3f * float(font.pixelSize());
             if (painter)
                 painter->fillRect(QRectF(origin.x(), origin.y() + height, width, 1), preview.border_color);
             height += 1;
@@ -831,27 +954,116 @@ static void add_code_line_formats(MarkdownPreview &preview, std::u16string_view 
     }
 }
 
-// A code block: its lines in the code font, colored by its language, inside a padded box. It doesn't wrap. Only the
-// lines in view are laid out when drawn.
+// A code line's width in columns, a tab reaching the next multiple of 4, and whether it's all ASCII, which a monospaced
+// font draws a column wide.
+static uint32_t count_code_columns(const MarkdownLine &line, const char16_t *units, bool &is_ascii)
+{
+    uint32_t columns = line.virtual_spaces;
+    is_ascii = true;
+    for (uint32_t index = line.start; index < line.end; ++index) {
+        columns = units[index] == u'\t' ? (columns / 4 + 1) * 4 : columns + 1;
+        is_ascii = is_ascii && units[index] < 0x80;
+    }
+    return columns;
+}
+
+// A code line's text: the spaces a tab left over before it, and its units.
+static QString make_code_line_text(const MarkdownLine &line, const char16_t *units)
+{
+    QString text(qsizetype(line.virtual_spaces), QChar(u' '));
+    text.append(QStringView(units + line.start, qsizetype(line.end - line.start)));
+    return text;
+}
+
+// Lays a code line out in preview.layout, wrapping at the width, each row line_height tall with the text text_top down
+// in it. Returns its rows.
+static float lay_out_code_line(MarkdownPreview &preview, const QString &text, const QList<QTextLayout::FormatRange> &formats,
+                               const QTextOption &option, float width, float line_height, float text_top)
+{
+    QTextLayout &layout = preview.layout;
+    layout.setText(text);
+    layout.setFont(preview.code_font);
+    layout.setFormats(formats);
+    layout.setTextOption(option);
+    layout.beginLayout();
+    while (true) {
+        QTextLine line = layout.createLine();
+        if (!line.isValid())
+            break;
+        line.setLineWidth(width);
+        line.setPosition(QPointF(0, float(line.lineNumber()) * line_height + text_top));
+    }
+    layout.endLayout();
+    return float(qMax(1, layout.lineCount()));
+}
+
+// A code block's copy button in the viewport, in its top right corner.
+static QRectF code_copy_button_rect(const MarkdownPreview &preview, uint32_t block)
+{
+    const MarkdownPlace &place = preview.places[block];
+    float size = css_pixels(preview, MARKDOWN_COPY_BUTTON_SIZE), inset = css_pixels(preview, MARKDOWN_COPY_BUTTON_INSET);
+    float top = place.top - float(preview.verticalScrollBar()->value());
+    return QRectF(place.left + place.width - inset - size, top + inset, size, size);
+}
+
+// A code block's copy button, while the mouse is over the block or for a while after it copied: two pages, or a check
+// mark once it has copied, on a box that lightens under the mouse.
+static void draw_code_copy_button(MarkdownPreview &preview, QPainter &painter, uint32_t block)
+{
+    QRectF button = code_copy_button_rect(preview, block);
+    bool is_copied = preview.copied_code_block == block;
+    bool is_hovered = preview.is_mouse_over && button.contains(preview.mouse_point);
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(preview.code_border_color, 1));
+    painter.setBrush(is_hovered ? preview.inline_code_color : preview.code_background_color);
+    painter.drawRoundedRect(button.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4);
+
+    // The icon in a 16 unit square in the middle.
+    float unit = button.width() / 28;
+    QPointF corner = button.topLeft() + QPointF(6 * unit, 6 * unit);
+    if (is_copied) {
+        painter.setPen(QPen(alert_color(preview, MarkdownAlert::Tip), 1.5 * unit, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        QPointF tick[3] = {corner + QPointF(3 * unit, 8.5 * unit), corner + QPointF(6.5 * unit, 12 * unit), corner + QPointF(13 * unit, 4.5 * unit)};
+        painter.drawPolyline(tick, 3);
+    } else {
+        painter.setPen(QPen(preview.text_color, 1.1 * unit));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRoundedRect(QRectF(corner + QPointF(5 * unit, 2 * unit), QSizeF(9 * unit, 9 * unit)), 1.5 * unit, 1.5 * unit);
+        painter.setBrush(is_hovered ? preview.inline_code_color : preview.code_background_color);
+        painter.drawRoundedRect(QRectF(corner + QPointF(2 * unit, 5 * unit), QSizeF(9 * unit, 9 * unit)), 1.5 * unit, 1.5 * unit);
+    }
+    painter.restore();
+}
+
+// A code block: its lines in the code font, colored by its language, wrapping at the block's width, inside a padded box
+// with a border, as tall as the block's measured height when it's drawn. Only the lines drawn are laid out, and the
+// lines too long for a row, to find their rows: a hit test's line at the point, every line for a copy, the lines in
+// view for drawing.
 static float lay_out_code_leaf(MarkdownPreview &preview, uint32_t block, float width, QPainter *painter, QPointF origin, float view_top, float view_bottom)
 {
     const MarkdownBlock &leaf = preview.data.blocks[block];
-    float padding = em(preview, MARKDOWN_CODE_PADDING);
-    float line_height = code_line_height(preview);
-    float height = float(leaf.lines_count) * line_height + 2 * padding;
-    if (!painter)
-        return height;
-
-    painter->save();
-    painter->setRenderHint(QPainter::Antialiasing);
-    painter->setPen(Qt::NoPen);
-    painter->setBrush(preview.code_background_color);
-    painter->drawRoundedRect(QRectF(origin.x(), origin.y(), width, height), 6, 6);
-    painter->setClipRect(QRectF(origin.x() + padding / 2, origin.y(), width - padding, height), Qt::IntersectClip);
-    painter->setPen(preview.text_color);
-
-    // The language is the info string's first word.
     const char16_t *units = preview.document->text.units.data();
+    float padding = css_pixels(preview, MARKDOWN_CODE_PADDING);
+    float line_height = code_line_height(preview);
+    float text_width = qMax(1.0f, width - 2 * padding);
+    QFontMetricsF metrics(preview.code_font);
+    float space_width = float(metrics.horizontalAdvance(u' '));
+    uint32_t row_columns = qMax(1u, uint32_t(text_width / space_width));
+    float text_top = (line_height - float(metrics.ascent() + metrics.descent())) / 2;
+    preview.display_links.clear();
+
+    if (painter) {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(QPen(preview.code_border_color, 1));
+        painter->setBrush(preview.code_background_color);
+        painter->drawRoundedRect(QRectF(origin.x(), origin.y(), width, preview.places[block].height).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
+        painter->restore();
+        painter->setPen(preview.text_color);
+    }
+
+    // The language is the info string's first word. Its colors need the lexer's state from every line before.
     Language language = Language::Plain;
     if (leaf.code.fence_char && leaf.code.info_end > leaf.code.info_start) {
         uint32_t word_end = leaf.code.info_start;
@@ -861,55 +1073,65 @@ static float lay_out_code_leaf(MarkdownPreview &preview, uint32_t block, float w
         if (language == Language::Count)
             language = Language::Plain;
     }
+    bool is_colored = painter && preview.text_pass == MarkdownTextPass::Draw && language != Language::Plain;
 
     // Each line is a text part, numbered by the line even when the lines above it aren't drawn.
-    QFontMetricsF metrics(preview.code_font);
-    float text_top = (line_height - float(metrics.ascent() + metrics.descent())) / 2;
     uint64_t first_part = preview.drawn_part;
     LexState state = {};
     QList<QTextLayout::FormatRange> formats;
     QTextOption option;
-    option.setWrapMode(QTextOption::NoWrap);
+    option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    option.setTabStopDistance(4 * space_width);
+    float y = padding;
     for (uint32_t index = 0; index < leaf.lines_count; ++index) {
         const MarkdownLine &line = preview.data.lines[leaf.lines_first + index];
-        QString text(qsizetype(line.virtual_spaces), QChar(u' '));
-        text.append(QStringView(units + line.start, qsizetype(line.end - line.start)));
-        float y = origin.y() + padding + float(index) * line_height;
-        bool is_visible = y + line_height >= view_top && y <= view_bottom;
-        if (!is_visible && language == Language::Plain)
-            continue;
-        add_code_line_formats(preview, std::u16string_view(reinterpret_cast<const char16_t *>(text.utf16()), size_t(text.size())), language, state, formats);
-        if (!is_visible)
-            continue;
+        bool is_ascii;
+        bool is_one_row = count_code_columns(line, units, is_ascii) <= row_columns && is_ascii;
+        QString text;
+        if (is_colored || !is_one_row)
+            text = make_code_line_text(line, units);
+        if (is_colored)
+            add_code_line_formats(preview, std::u16string_view(reinterpret_cast<const char16_t *>(text.utf16()), size_t(text.size())), language, state, formats);
 
-        QTextLayout &layout = preview.layout;
-        layout.setText(text);
-        layout.setFont(preview.code_font);
-        layout.setFormats(formats);
-        layout.setTextOption(option);
-        layout.beginLayout();
-        QTextLine text_line = layout.createLine();
-        if (text_line.isValid()) {
-            text_line.setLineWidth(1e6);
-            text_line.setPosition(QPointF(0, text_top));
+        // A line too long for a row is laid out for its rows.
+        float rows = 1;
+        if (!is_one_row)
+            rows = lay_out_code_line(preview, text, formats, option, text_width, line_height, text_top);
+
+        // Whether it's drawn: in view, under a hit test's point or the last line, or copied.
+        float top = origin.y() + y, bottom = top + rows * line_height;
+        bool is_drawn = top <= view_bottom && bottom >= view_top;
+        if (preview.text_pass == MarkdownTextPass::HitTest)
+            is_drawn = top <= preview.hit_point.y() && (bottom > preview.hit_point.y() || index + 1 == leaf.lines_count);
+        if (!painter || !is_drawn) {
+            y += rows * line_height;
+            continue;
         }
-        layout.endLayout();
+
+        if (is_one_row) {
+            if (text.isNull())
+                text = make_code_line_text(line, units);
+            lay_out_code_line(preview, text, formats, option, text_width, line_height, text_top);
+        }
         preview.drawn_part = first_part + index;
-        draw_text_part(preview, *painter, QPointF(origin.x() + padding, y));
+        draw_text_part(preview, *painter, QPointF(origin.x() + padding, top));
+        y += rows * line_height;
     }
-    painter->restore();
-    return height;
+
+    if (painter && preview.text_pass == MarkdownTextPass::Draw && (preview.hovered_block == block || preview.copied_code_block == block))
+        draw_code_copy_button(preview, *painter, block);
+    return y + padding;
 }
 
 // A table: column widths from the cells' natural widths, shrunk to fit when they're too wide, so long cells wrap;
-// rows as tall as their tallest cell; the header bold; borders around every cell; every other body row tinted.
+// rows as tall as their tallest cell; the header bold, with a strong rule under it, and a faint one between body rows.
 static float lay_out_table_leaf(MarkdownPreview &preview, uint32_t block, float width, QPainter *painter, QPointF origin)
 {
     MarkdownData &data = preview.data;
     const MarkdownBlock &table = data.blocks[block];
     const char16_t *units = preview.document->text.units.data();
     uint32_t columns = table.table.column_count;
-    float padding_x = em(preview, MARKDOWN_CELL_PADDING_X), padding_y = em(preview, MARKDOWN_CELL_PADDING_Y);
+    float padding_x = css_pixels(preview, MARKDOWN_CELL_PADDING_X), padding_y = css_pixels(preview, MARKDOWN_CELL_PADDING_Y);
     float line_height = body_line_height(preview);
 
     // Natural widths: each cell laid out on one line.
@@ -968,9 +1190,14 @@ static float lay_out_table_leaf(MarkdownPreview &preview, uint32_t block, float 
         }
         row_height += 2 * padding_y;
 
+        // The rule above the row: the header's under it, and a faint one between body rows.
+        if (row > 0) {
+            if (painter)
+                painter->fillRect(QRectF(origin.x(), origin.y() + y, table_width, 1), row == 1 ? preview.header_border_color : preview.border_color);
+            y += 1;
+        }
+
         if (painter) {
-            if (row > 0 && row % 2 == 0)
-                painter->fillRect(QRectF(origin.x(), origin.y() + y, table_width, row_height), preview.code_background_color);
             float x = 0;
             for (uint32_t cell = 0; cell < columns; ++cell) {
                 parse_markdown_cell_inlines(data, units, starts[cell], ends[cell], preview.inline_data);
@@ -979,17 +1206,11 @@ static float lay_out_table_leaf(MarkdownPreview &preview, uint32_t block, float 
                 painter->setPen(preview.text_color);
                 lay_out_display_text(preview, preview.body_font, line_height, widths[cell] - 2 * padding_x, alignment, painter,
                                      QPointF(origin.x() + x + padding_x, origin.y() + y + padding_y));
-                // The cell's top and left border; the table's right and bottom ones follow, all inside its box.
-                painter->fillRect(QRectF(origin.x() + x, origin.y() + y, widths[cell], 1), preview.border_color);
-                painter->fillRect(QRectF(origin.x() + x, origin.y() + y, 1, row_height), preview.border_color);
                 x += widths[cell];
             }
-            painter->fillRect(QRectF(origin.x() + table_width - 1, origin.y() + y, 1, row_height), preview.border_color);
         }
         y += row_height;
     }
-    if (painter)
-        painter->fillRect(QRectF(origin.x(), origin.y() + y - 1, table_width, 1), preview.border_color);
     return y;
 }
 
@@ -1006,10 +1227,11 @@ static float lay_out_leaf(MarkdownPreview &preview, uint32_t block, float width,
             return lay_out_html_leaf(preview, block, width, painter, origin);
         case MarkdownBlockKind::Table:
             return lay_out_table_leaf(preview, block, width, painter, origin);
+        // A thematic break is 2 pixels tall, its bottom one drawn.
         case MarkdownBlockKind::ThematicBreak:
             if (painter)
-                painter->fillRect(QRectF(origin.x(), origin.y(), width, em(preview, 0.25f)), preview.border_color);
-            return em(preview, 0.25f);
+                painter->fillRect(QRectF(origin.x(), origin.y() + 1, width, 1), preview.border_color);
+            return 2;
         default:
             return 0;
     }
@@ -1023,21 +1245,32 @@ static bool is_leaf(MarkdownBlockKind kind)
 }
 
 // A leaf's height before it's measured: its lines, each as many rows as its characters would take at about half an
-// em each. Code blocks and thematic breaks are exact.
+// em each, or a code line's columns at the code font's. Thematic breaks are exact.
 static float estimate_leaf_height(MarkdownPreview &preview, uint32_t block, float width)
 {
     const MarkdownBlock &leaf = preview.data.blocks[block];
     switch (leaf.kind) {
-        case MarkdownBlockKind::CodeBlock:
         case MarkdownBlockKind::ThematicBreak:
-            return lay_out_leaf(preview, block, width, nullptr, QPointF(), 0, 0);
+            return 2;
+        case MarkdownBlockKind::CodeBlock: {
+            float padding = css_pixels(preview, MARKDOWN_CODE_PADDING);
+            float space_width = float(QFontMetricsF(preview.code_font).horizontalAdvance(u' '));
+            float row_columns = qMax(1.0f, std::floor(qMax(1.0f, width - 2 * padding) / space_width));
+            const char16_t *units = preview.document->text.units.data();
+            float rows = 0;
+            for (uint32_t index = leaf.lines_first; index < leaf.lines_first + leaf.lines_count; ++index) {
+                bool is_ascii;
+                rows += qMax(1.0f, std::ceil(float(count_code_columns(preview.data.lines[index], units, is_ascii)) / row_columns));
+            }
+            return rows * code_line_height(preview) + 2 * padding;
+        }
         case MarkdownBlockKind::FrontMatter:
             return 0;
         case MarkdownBlockKind::Heading:
             return std::round(em(preview, MARKDOWN_HEADING_SIZES[leaf.heading_level - 1] * MARKDOWN_HEADING_LINE_HEIGHT)) +
-                   (leaf.heading_level <= 2 ? em(preview, 0.3f) + 1 : 0);
+                   (leaf.heading_level <= 2 ? em(preview, 0.3f * MARKDOWN_HEADING_SIZES[leaf.heading_level - 1]) + 1 : 0);
         case MarkdownBlockKind::Table:
-            return float(leaf.lines_count) * (body_line_height(preview) + 2 * em(preview, MARKDOWN_CELL_PADDING_Y));
+            return float(leaf.lines_count) * (body_line_height(preview) + 2 * css_pixels(preview, MARKDOWN_CELL_PADDING_Y) + 1);
         default: {
             float per_row = qMax(1.0f, width / em(preview, 0.5f));
             float rows = 0;
@@ -1054,19 +1287,56 @@ static float estimate_leaf_height(MarkdownPreview &preview, uint32_t block, floa
 // Placing blocks.
 //
 
-// The gap between two blocks next to each other in a container, as GitHub's style puts them: none inside a tight
-// list's items, a quarter em between its items, an em between most blocks, and more above headings and around
-// thematic breaks.
-static float gap_between(const MarkdownPreview &preview, const MarkdownBlock &container, MarkdownBlockKind previous, MarkdownBlockKind next)
+// The margin VS Code's style puts above a block: 24 px above headings but the first level's, 7 px above thematic
+// breaks, and none above the rest.
+static float margin_above(const MarkdownPreview &preview, uint32_t index)
 {
-    const MarkdownData &data = preview.data;
-    if (container.kind == MarkdownBlockKind::ListItem && data.blocks[container.parent].list.is_tight)
-        return 0;
-    if (container.kind == MarkdownBlockKind::List)
-        return container.list.is_tight ? em(preview, MARKDOWN_TIGHT_ITEM_GAP) : em(preview, MARKDOWN_BLOCK_GAP);
-    if (next == MarkdownBlockKind::Heading || next == MarkdownBlockKind::ThematicBreak || previous == MarkdownBlockKind::ThematicBreak)
-        return em(preview, MARKDOWN_HEADING_GAP);
-    return em(preview, MARKDOWN_BLOCK_GAP);
+    const MarkdownBlock &block = preview.data.blocks[index];
+    if (block.kind == MarkdownBlockKind::Heading)
+        return block.heading_level == 1 ? 0 : css_pixels(preview, MARKDOWN_HEADING_MARGIN);
+    return block.kind == MarkdownBlockKind::ThematicBreak ? css_pixels(preview, MARKDOWN_RULE_MARGIN) : 0;
+}
+
+// The margin it puts below a block: 16 px below paragraphs, headings and HTML, 0.7em below lists, tables and the
+// paragraphs of a loose list's items, 1em below code, 7 px below thematic breaks. A tight list's items hold no
+// paragraphs, only text, and a list there that starts the item has no margin. Other containers have none of their own.
+static float margin_below(const MarkdownPreview &preview, uint32_t index)
+{
+    const std::vector<MarkdownBlock> &blocks = preview.data.blocks;
+    const MarkdownBlock &block = blocks[index];
+    const MarkdownBlock &parent = blocks[block.parent];
+    bool is_in_item = parent.kind == MarkdownBlockKind::ListItem || parent.kind == MarkdownBlockKind::FootnoteDefinition;
+    bool is_in_tight_item = parent.kind == MarkdownBlockKind::ListItem && blocks[parent.parent].list.is_tight;
+    switch (block.kind) {
+        case MarkdownBlockKind::Paragraph:
+            return is_in_tight_item ? 0 : css_pixels(preview, is_in_item ? MARKDOWN_LIST_MARGIN : MARKDOWN_PARAGRAPH_MARGIN);
+        case MarkdownBlockKind::Heading:
+        case MarkdownBlockKind::HtmlBlock:
+            return css_pixels(preview, MARKDOWN_PARAGRAPH_MARGIN);
+        case MarkdownBlockKind::List:
+            return is_in_tight_item ? 0 : css_pixels(preview, MARKDOWN_LIST_MARGIN);
+        case MarkdownBlockKind::Table:
+            return css_pixels(preview, MARKDOWN_LIST_MARGIN);
+        case MarkdownBlockKind::CodeBlock:
+            return css_pixels(preview, MARKDOWN_CODE_MARGIN);
+        case MarkdownBlockKind::ThematicBreak:
+            return css_pixels(preview, MARKDOWN_RULE_MARGIN);
+        default:
+            return 0;
+    }
+}
+
+// A block's margin above, collapsed with the margins of the first blocks inside it, which pass through containers with
+// nothing above their first child. An alert's title is something.
+static float collapsed_margin_above(const MarkdownPreview &preview, uint32_t index)
+{
+    const std::vector<MarkdownBlock> &blocks = preview.data.blocks;
+    float margin = margin_above(preview, index);
+    while (!is_leaf(blocks[index].kind) && blocks[index].last_child != NO_MARKDOWN_BLOCK && blocks[index].alert == MarkdownAlert::None) {
+        index += 1;
+        margin = qMax(margin, margin_above(preview, index));
+    }
+    return margin;
 }
 
 // How far a container's children are indented from its left, and how much it gives up on its right.
@@ -1075,13 +1345,13 @@ static void find_container_insets(const MarkdownPreview &preview, const Markdown
     left = right = top = 0;
     switch (container.kind) {
         case MarkdownBlockKind::BlockQuote:
-            left = em(preview, MARKDOWN_QUOTE_INDENT);
-            right = em(preview, 1.0f);
+            left = css_pixels(preview, MARKDOWN_QUOTE_LEFT);
+            right = css_pixels(preview, MARKDOWN_QUOTE_RIGHT);
             if (container.alert != MarkdownAlert::None)
                 top = body_line_height(preview) + em(preview, 0.5f);
             break;
         case MarkdownBlockKind::List:
-            left = em(preview, MARKDOWN_LIST_INDENT);
+            left = css_pixels(preview, MARKDOWN_LIST_INDENT);
             break;
         default:
             break;
@@ -1107,7 +1377,7 @@ static float place_run(MarkdownPreview &preview, std::vector<MarkdownPlacing> &s
             MarkdownPlacing &holder = stack.back();
             holder.next_top = closed_place.bottom;
             holder.has_child = true;
-            holder.last_child_kind = data.blocks[closed.block].kind;
+            holder.margin_below = qMax(margin_below(preview, closed.block), closed.margin_below);
         }
 
         MarkdownPlacing &holder = stack.back();
@@ -1124,16 +1394,22 @@ static float place_run(MarkdownPreview &preview, std::vector<MarkdownPlacing> &s
             continue;
         }
 
-        float gap = holder.has_child ? gap_between(preview, container, holder.last_child_kind, block.kind) : inset_top;
+        // The gap above: the larger of the margins meeting there. A container's first child's margin passes out
+        // through the container, but the document's padding stops it.
+        float gap = inset_top;
+        if (holder.has_child)
+            gap = qMax(holder.margin_below, collapsed_margin_above(preview, index));
+        else if (holder.block == 0)
+            gap = collapsed_margin_above(preview, index);
         place.top = holder.next_top + gap;
 
         if (is_leaf(block.kind)) {
             place.bottom = place.top + place.height;
             holder.next_top = place.bottom;
             holder.has_child = true;
-            holder.last_child_kind = block.kind;
+            holder.margin_below = margin_below(preview, index);
         } else {
-            stack.push_back({index, place.top, false, MarkdownBlockKind::Document});
+            stack.push_back({index, place.top, false, 0});
         }
     }
 
@@ -1144,7 +1420,7 @@ static float place_run(MarkdownPreview &preview, std::vector<MarkdownPlacing> &s
         closed_place.bottom = closed.has_child ? closed.next_top : closed_place.top + body_line_height(preview);
         stack.back().next_top = closed_place.bottom;
         stack.back().has_child = true;
-        stack.back().last_child_kind = data.blocks[closed.block].kind;
+        stack.back().margin_below = qMax(margin_below(preview, closed.block), closed.margin_below);
     }
     return stack.back().next_top;
 }
@@ -1157,10 +1433,11 @@ static void place_blocks(MarkdownPreview &preview)
     if (data.blocks.empty())
         return;
 
-    float width = qMax(1.0f, float(preview.viewport()->width()) - 2 * MARKDOWN_PADDING);
+    float width = markdown_text_width(preview);
+    float top_padding = css_pixels(preview, MARKDOWN_TOP_PADDING);
     MarkdownPlace &document = preview.places[0];
-    document.top = MARKDOWN_PADDING;
-    document.left = MARKDOWN_PADDING;
+    document.top = top_padding;
+    document.left = css_pixels(preview, MARKDOWN_SIDE_PADDING);
     document.width = width;
 
     // Items count their siblings before them.
@@ -1179,7 +1456,7 @@ static void place_blocks(MarkdownPreview &preview)
     // The flow ends where the first footnote definition starts in the drawn order.
     std::vector<MarkdownPlacing> &stack = preview.placing_stack;
     stack.clear();
-    stack.push_back({0, MARKDOWN_PADDING, false, MarkdownBlockKind::Document});
+    stack.push_back({0, top_padding, false, 0});
     size_t flow_end = preview.drawn_order.size();
     for (size_t order = 0; order < preview.drawn_order.size(); ++order) {
         if (data.blocks[preview.drawn_order[order]].kind == MarkdownBlockKind::FootnoteDefinition) {
@@ -1190,9 +1467,9 @@ static void place_blocks(MarkdownPreview &preview)
     preview.flow_end = flow_end;
     float bottom = place_run(preview, stack, 1, flow_end);
 
-    // The footnotes, below a rule.
+    // The footnotes, below a rule with a heading's margin above and below it.
     if (flow_end < preview.drawn_order.size()) {
-        stack.back().next_top = bottom + em(preview, MARKDOWN_HEADING_GAP) * 2;
+        stack.back().next_top = bottom + css_pixels(preview, MARKDOWN_HEADING_MARGIN) * 2;
         stack.back().has_child = false;
         size_t order = flow_end;
         while (order < preview.drawn_order.size()) {
@@ -1203,11 +1480,11 @@ static void place_blocks(MarkdownPreview &preview)
 
             // A definition is placed as the document's child, whatever held it.
             MarkdownPlace &place = preview.places[definition];
-            place.left = MARKDOWN_PADDING + em(preview, MARKDOWN_LIST_INDENT);
-            place.width = qMax(1.0f, width - em(preview, MARKDOWN_LIST_INDENT));
-            place.top = stack.back().next_top + (stack.back().has_child ? em(preview, MARKDOWN_TIGHT_ITEM_GAP) : 0);
+            place.left = document.left + css_pixels(preview, MARKDOWN_LIST_INDENT);
+            place.width = qMax(1.0f, width - css_pixels(preview, MARKDOWN_LIST_INDENT));
+            place.top = stack.back().next_top + (stack.back().has_child ? stack.back().margin_below : 0);
             place.number = data.blocks[definition].footnote.number;
-            stack.push_back({definition, place.top, false, MarkdownBlockKind::Document});
+            stack.push_back({definition, place.top, false, 0});
             bottom = place_run(preview, stack, order + 1, end);
             place.bottom = qMax(place.top + body_line_height(preview), bottom);
             stack.back().next_top = place.bottom;
@@ -1217,8 +1494,9 @@ static void place_blocks(MarkdownPreview &preview)
         bottom = stack.back().next_top;
     }
 
+    // The last block's margin is below the document's end.
     document.bottom = bottom;
-    preview.content_height = bottom + MARKDOWN_PADDING;
+    preview.content_height = bottom + stack.back().margin_below;
     bool was_placing = preview.is_placing_view;
     preview.is_placing_view = true;
     QScrollBar *bar = preview.verticalScrollBar();
@@ -1272,11 +1550,24 @@ static void make_drawn_order(MarkdownPreview &preview)
     }
 }
 
+// The selection, the hover and the copy button's check mark name blocks and parts by index, which change when the
+// document is read again or edited.
+static void forget_markdown_places(MarkdownPreview &preview)
+{
+    preview.selection_anchor = preview.selection_end = {};
+    preview.unit_start = preview.unit_end = {};
+    preview.is_selecting = false;
+    preview.hovered_block = NO_MARKDOWN_BLOCK;
+    preview.hover = {};
+    preview.hover.link_part = UINT64_MAX;
+    preview.copied_code_block = NO_MARKDOWN_BLOCK;
+}
+
 // Reads the document's blocks again, every leaf's height estimated until it's measured.
 static void read_markdown_document(MarkdownPreview &preview)
 {
     MarkdownData &data = preview.data;
-    preview.selection_anchor = preview.selection_end = {};
+    forget_markdown_places(preview);
     if (!preview.document) {
         data.blocks.clear();
         preview.places.clear();
@@ -1289,7 +1580,7 @@ static void read_markdown_document(MarkdownPreview &preview)
     parse_markdown_blocks(data, units.data(), uint32_t(units.size()), true);
     make_drawn_order(preview);
     preview.places.assign(data.blocks.size(), MarkdownPlace{});
-    float width = qMax(1.0f, float(preview.viewport()->width()) - 2 * MARKDOWN_PADDING);
+    float width = markdown_text_width(preview);
     for (uint32_t index = 0; index < data.blocks.size(); ++index) {
         if (is_leaf(data.blocks[index].kind))
             preview.places[index].height = estimate_leaf_height(preview, index, width);
@@ -1396,8 +1687,7 @@ static void update_markdown_preview(MarkdownPreview &preview, TextChange change)
         return;
     }
 
-    // A selection's places are in the drawn order, which the edit changes.
-    preview.selection_anchor = preview.selection_end = {};
+    forget_markdown_places(preview);
 
     // Where the view is, as a place in the source: the start of the block at its top, moved by the edit, and how far
     // into that block the view is.
@@ -1465,7 +1755,7 @@ static void update_markdown_preview(MarkdownPreview &preview, TextChange change)
 
     // The leaves between are new: estimated, placed, then measured at once when there are few, and placed again.
     uint32_t middle_end = first_back == NO_MARKDOWN_BLOCK ? uint32_t(new_blocks.size()) : first_back;
-    float width = qMax(1.0f, float(preview.viewport()->width()) - 2 * MARKDOWN_PADDING);
+    float width = markdown_text_width(preview);
     uint32_t new_leaf_count = 0;
     for (uint32_t index = new_front; index < middle_end; ++index) {
         if (is_leaf(new_blocks[index].kind)) {
@@ -1580,30 +1870,82 @@ static uint32_t markdown_line_at_y(const MarkdownPreview &preview, float y)
     return qMin(line, block.last_line);
 }
 
-// The mark beside the leaf holding the caret's line: a bar in the left margin, as tall as the leaf. Empty when the
-// line is between blocks.
-static QRect caret_mark_rect(const MarkdownPreview &preview)
+// Whether VS Code marks a block with a bar when it holds the caret's line or the mouse: paragraphs but a tight list's
+// text, headings, code, tables, thematic breaks, quotes and list items. Not lists, HTML, or the document.
+static bool is_line_element(const MarkdownPreview &preview, uint32_t index)
 {
-    if (preview.caret_line == NO_POSITION || preview.flow_end == 0)
-        return QRect();
-    uint32_t index = preview.drawn_order[find_drawn_block_at_line(preview, preview.caret_line)];
-    const MarkdownBlock &block = preview.data.blocks[index];
-    if (!is_leaf(block.kind) || preview.caret_line > block.last_line)
-        return QRect();
-    const MarkdownPlace &place = preview.places[index];
-    float scroll = float(preview.verticalScrollBar()->value());
-    int top = int(std::floor(place.top - scroll)), bottom = int(std::ceil(place.bottom - scroll));
-    return QRect(int(MARKDOWN_PADDING / 2) - 1, top, 2, bottom - top);
+    const std::vector<MarkdownBlock> &blocks = preview.data.blocks;
+    const MarkdownBlock &block = blocks[index];
+    switch (block.kind) {
+        case MarkdownBlockKind::Paragraph: {
+            const MarkdownBlock &parent = blocks[block.parent];
+            return parent.kind != MarkdownBlockKind::ListItem || !blocks[parent.parent].list.is_tight;
+        }
+        case MarkdownBlockKind::Heading:
+        case MarkdownBlockKind::CodeBlock:
+        case MarkdownBlockKind::Table:
+        case MarkdownBlockKind::ThematicBreak:
+        case MarkdownBlockKind::BlockQuote:
+        case MarkdownBlockKind::ListItem:
+            return true;
+        default:
+            return false;
+    }
 }
 
-// Marks the editor caret's line, drawing again only where the mark was and where it goes.
+// A block's bar in the viewport: 3 pixels wide, 12 left of the block, 30 of a list item, and as tall as it. A code
+// block's is beside its lines, inside its padding.
+static QRect line_bar_rect(const MarkdownPreview &preview, uint32_t index)
+{
+    if (index == NO_MARKDOWN_BLOCK)
+        return QRect();
+    const MarkdownPlace &place = preview.places[index];
+    MarkdownBlockKind kind = preview.data.blocks[index].kind;
+    float scroll = float(preview.verticalScrollBar()->value());
+    float left = place.left - css_pixels(preview, kind == MarkdownBlockKind::ListItem ? MARKDOWN_ITEM_LINE_BAR_OFFSET : MARKDOWN_LINE_BAR_OFFSET);
+    float top = place.top - scroll, bottom = place.bottom - scroll;
+    if (kind == MarkdownBlockKind::CodeBlock) {
+        float padding = css_pixels(preview, MARKDOWN_CODE_PADDING);
+        left += padding;
+        top += padding;
+        bottom -= padding;
+    }
+    int width = qMax(1, int(std::round(css_pixels(preview, MARKDOWN_LINE_BAR_WIDTH))));
+    return QRect(int(std::round(left)), int(std::floor(top)), width, int(std::ceil(bottom) - std::floor(top)));
+}
+
+// The block VS Code marks for the editor caret's line: the first marked block starting on the line, or when none does,
+// the last one starting above it. NO_MARKDOWN_BLOCK when there's none.
+static uint32_t find_caret_block(const MarkdownPreview &preview)
+{
+    uint32_t line = preview.caret_line;
+    if (line == NO_POSITION || preview.flow_end == 0)
+        return NO_MARKDOWN_BLOCK;
+    size_t last = find_drawn_block_at_line(preview, line);
+    size_t first = last;
+    while (first > 0 && preview.data.blocks[preview.drawn_order[first - 1]].first_line == line)
+        first -= 1;
+
+    for (size_t order = first; order <= last && preview.data.blocks[preview.drawn_order[order]].first_line == line; ++order) {
+        if (is_line_element(preview, preview.drawn_order[order]))
+            return preview.drawn_order[order];
+    }
+    for (size_t order = last + 1; order > 0; --order) {
+        uint32_t index = preview.drawn_order[order - 1];
+        if (preview.data.blocks[index].first_line < line && is_line_element(preview, index))
+            return index;
+    }
+    return NO_MARKDOWN_BLOCK;
+}
+
+// Marks the editor caret's line, drawing again only where the bar was and where it goes.
 static void set_markdown_caret_line(MarkdownPreview &preview, uint32_t line)
 {
     if (line == preview.caret_line)
         return;
-    QRect before = caret_mark_rect(preview);
+    QRect before = line_bar_rect(preview, find_caret_block(preview));
     preview.caret_line = line;
-    QRect after = caret_mark_rect(preview);
+    QRect after = line_bar_rect(preview, find_caret_block(preview));
     if (before != after) {
         preview.viewport()->update(before);
         preview.viewport()->update(after);
@@ -1648,8 +1990,34 @@ static void place_blocks_keeping_view(MarkdownPreview &preview)
     preview.is_placing_view = was_placing;
 }
 
+// With the mouse's handling, below.
+static MarkdownHit find_text_hit_at(MarkdownPreview &preview, QPointF point);
+static void update_markdown_hover(MarkdownPreview &preview);
+static void extend_markdown_selection(MarkdownPreview &preview, const MarkdownHit &hit);
+
 void MarkdownPreview::timerEvent(QTimerEvent *event)
 {
+    // A copy button's check mark goes after a while.
+    if (event->timerId() == copied_timer.timerId()) {
+        copied_timer.stop();
+        copied_code_block = NO_MARKDOWN_BLOCK;
+        viewport()->update();
+        return;
+    }
+
+    // A drag above or below the view scrolls by how far past the edge the mouse is, and the selection follows.
+    if (event->timerId() == drag_scroll_timer.timerId()) {
+        float height = float(viewport()->height());
+        float past = mouse_point.y() < 0 ? float(mouse_point.y()) : float(mouse_point.y()) >= height ? float(mouse_point.y()) - height + 1 : 0;
+        if (!is_selecting || past == 0 || !document || drawn_order.empty()) {
+            drag_scroll_timer.stop();
+            return;
+        }
+        verticalScrollBar()->setValue(verticalScrollBar()->value() + int(past));
+        extend_markdown_selection(*this, find_text_hit_at(*this, mouse_point));
+        return;
+    }
+
     if (event->timerId() != measure_timer.timerId()) {
         QAbstractScrollArea::timerEvent(event);
         return;
@@ -1679,7 +2047,7 @@ void MarkdownPreview::timerEvent(QTimerEvent *event)
 void MarkdownPreview::resizeEvent(QResizeEvent *event)
 {
     QAbstractScrollArea::resizeEvent(event);
-    float width = qMax(1.0f, float(viewport()->width()) - 2 * MARKDOWN_PADDING);
+    float width = markdown_text_width(*this);
     if (width != measured_width) {
         measured_width = width;
         for (MarkdownPlace &place : places)
@@ -1718,11 +2086,14 @@ static bool measure_view(MarkdownPreview &preview)
 // moved any block, everything is drawn again.
 void MarkdownPreview::scrollContentsBy(int, int dy)
 {
-    if (is_placing_view || needs_placing || measure_view(*this)) {
+    if (is_placing_view || needs_placing || measure_view(*this))
         viewport()->update();
-        return;
-    }
-    viewport()->scroll(0, dy);
+    else
+        viewport()->scroll(0, dy);
+
+    // What's under the mouse moved.
+    if (is_mouse_over && !is_selecting)
+        update_markdown_hover(*this);
 }
 
 //
@@ -1796,11 +2167,21 @@ static void draw_container(MarkdownPreview &preview, QPainter &painter, uint32_t
     float baseline = top + (body_line_height(preview) - float(metrics.ascent() + metrics.descent())) / 2 + float(metrics.ascent());
 
     switch (block.kind) {
+        // A quote is tinted, with a bar down its left side. An alert keeps GitHub's look: a bar in its color, an icon and
+        // a title.
         case MarkdownBlockKind::BlockQuote: {
-            QColor bar = block.alert != MarkdownAlert::None ? alert_color(preview, block.alert) : preview.border_color;
-            painter.fillRect(QRectF(place.left, top, em(preview, MARKDOWN_QUOTE_BAR), bottom - top), bar);
+            QColor bar = block.alert != MarkdownAlert::None ? alert_color(preview, block.alert) : preview.quote_bar_color;
+            if (block.alert == MarkdownAlert::None) {
+                painter.save();
+                painter.setRenderHint(QPainter::Antialiasing);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(preview.code_background_color);
+                painter.drawRoundedRect(QRectF(place.left, top, place.width, bottom - top), 2, 2);
+                painter.restore();
+            }
+            painter.fillRect(QRectF(place.left, top, css_pixels(preview, MARKDOWN_QUOTE_BAR), bottom - top), bar);
             if (block.alert != MarkdownAlert::None) {
-                float x = place.left + em(preview, MARKDOWN_QUOTE_INDENT), size = em(preview, 1.0f);
+                float x = place.left + css_pixels(preview, MARKDOWN_QUOTE_LEFT), size = em(preview, 1.0f);
                 draw_alert_icon(painter, block.alert, x, top + (body_line_height(preview) - size) / 2, size, bar);
                 QFont title = preview.body_font;
                 title.setWeight(QFont::DemiBold);
@@ -1854,7 +2235,8 @@ static void draw_container(MarkdownPreview &preview, QPainter &painter, uint32_t
             painter.setPen(preview.muted_color);
             painter.drawText(QPointF(place.left - em(preview, 0.4f) - float(metrics.horizontalAdvance(number)), baseline), number);
             if (block.footnote.number == 1)
-                painter.fillRect(QRectF(MARKDOWN_PADDING, top - em(preview, MARKDOWN_HEADING_GAP), preview.places[0].width, 1), preview.border_color);
+                painter.fillRect(QRectF(preview.places[0].left, top - css_pixels(preview, MARKDOWN_HEADING_MARGIN), preview.places[0].width, 1),
+                                 preview.border_color);
             break;
         }
 
@@ -1909,18 +2291,28 @@ void MarkdownPreview::paintEvent(QPaintEvent *event)
         lay_out_leaf(*this, index, place.width, &painter, QPointF(place.left, place.top - scroll), draw_top, draw_bottom);
     }
 
-    QRect mark = caret_mark_rect(*this);
-    if (mark.intersects(event->rect()))
-        painter.fillRect(mark, muted_color);
+    // VS Code's bars: brighter beside the block under the mouse and every block around it, and fainter beside the block
+    // holding the caret's line.
+    QColor caret_bar_color = theme->dark ? QColor(255, 255, 255, 102) : QColor(0, 0, 0, 38);
+    QColor hover_bar_color = theme->dark ? QColor(255, 255, 255, 153) : QColor(0, 0, 0, 102);
+    uint32_t caret_block = find_caret_block(*this);
+    bool is_caret_block_hovered = false;
+    for (uint32_t each = hovered_block; each != NO_MARKDOWN_BLOCK && each != 0; each = data.blocks[each].parent) {
+        if (is_line_element(*this, each))
+            painter.fillRect(line_bar_rect(*this, each), hover_bar_color);
+        is_caret_block_hovered = is_caret_block_hovered || each == caret_block;
+    }
+    if (!is_caret_block_hovered)
+        painter.fillRect(line_bar_rect(*this, caret_block), caret_bar_color);
 }
 
 //
-// Selecting and copying text.
+// The mouse: hovering, selecting, copying, and following links.
 //
 
-// The place in the text at a point in the viewport, in the leaf at its height or the leaf after it when it's between
-// leaves. It runs the leaf's drawing code into a 1-pixel image, so it finds the text exactly where it's drawn.
-static MarkdownTextPlace find_text_place_at(MarkdownPreview &preview, QPointF point)
+// What's at a point in the viewport, in the leaf at its height or the leaf after it when it's between leaves. It runs
+// the leaf's drawing code into a 1-pixel image, so it finds the text exactly where it's drawn.
+static MarkdownHit find_text_hit_at(MarkdownPreview &preview, QPointF point)
 {
     float scroll = float(preview.verticalScrollBar()->value());
     size_t order = find_drawn_block_at(preview, float(point.y()) + scroll);
@@ -1933,14 +2325,105 @@ static MarkdownTextPlace find_text_place_at(MarkdownPreview &preview, QPointF po
     QPainter painter(&pixel);
     preview.text_pass = MarkdownTextPass::HitTest;
     preview.hit_point = point;
-    preview.hit_place = {uint64_t(order) << 32, 0};
-    preview.hit_part_top = -INFINITY;
+    preview.hit = {};
+    preview.hit.place = {uint64_t(order) << 32, 0};
+    preview.hit.part_top = -INFINITY;
+    preview.hit.link_part = UINT64_MAX;
     preview.drawn_part = uint64_t(order) << 32;
-    float view_height = float(preview.viewport()->height());
-    lay_out_leaf(preview, index, place.width, &painter, QPointF(place.left, place.top - scroll), float(point.y()) - view_height,
-                 float(point.y()));
+    lay_out_leaf(preview, index, place.width, &painter, QPointF(place.left, place.top - scroll), float(point.y()), float(point.y()));
     preview.text_pass = MarkdownTextPass::Draw;
-    return preview.hit_place;
+    return preview.hit;
+}
+
+// The deepest block whose box holds a point in the viewport, or NO_MARKDOWN_BLOCK.
+static uint32_t find_block_at(const MarkdownPreview &preview, QPointF point)
+{
+    if (preview.drawn_order.empty())
+        return NO_MARKDOWN_BLOCK;
+    float x = float(point.x()), y = float(point.y()) + float(preview.verticalScrollBar()->value());
+    uint32_t index = preview.drawn_order[find_drawn_block_at(preview, y)];
+    while (index != 0 && index != NO_MARKDOWN_BLOCK) {
+        const MarkdownPlace &place = preview.places[index];
+        if (x >= place.left && x < place.left + place.width && y >= place.top && y < place.bottom)
+            return index;
+        index = preview.data.blocks[index].parent;
+    }
+    return NO_MARKDOWN_BLOCK;
+}
+
+// What's under the mouse: the block VS Code marks with bars, the code block showing its copy button, and the link
+// underlined. The mouse is a hand on a link or a copy button, an I-beam on text, and an arrow elsewhere.
+static void update_markdown_hover(MarkdownPreview &preview)
+{
+    uint32_t block = NO_MARKDOWN_BLOCK;
+    MarkdownHit hit = {};
+    hit.link_part = UINT64_MAX;
+    if (preview.is_mouse_over && preview.document && !preview.drawn_order.empty()) {
+        block = find_block_at(preview, preview.mouse_point);
+        hit = find_text_hit_at(preview, preview.mouse_point);
+    }
+    bool is_on_copy_button = block != NO_MARKDOWN_BLOCK && preview.data.blocks[block].kind == MarkdownBlockKind::CodeBlock &&
+                             code_copy_button_rect(preview, block).contains(preview.mouse_point);
+
+    bool is_changed = block != preview.hovered_block || hit.link_part != preview.hover.link_part || hit.link_start != preview.hover.link_start;
+    preview.hovered_block = block;
+    preview.hover = hit;
+    if (is_changed)
+        preview.viewport()->update();
+    else if (block != NO_MARKDOWN_BLOCK && preview.data.blocks[block].kind == MarkdownBlockKind::CodeBlock)
+        preview.viewport()->update(code_copy_button_rect(preview, block).toAlignedRect());
+
+    Qt::CursorShape shape = Qt::ArrowCursor;
+    if (hit.link_part != UINT64_MAX || is_on_copy_button)
+        shape = Qt::PointingHandCursor;
+    else if (hit.is_over_text)
+        shape = Qt::IBeamCursor;
+    if (preview.viewport()->cursor().shape() != shape)
+        preview.viewport()->setCursor(shape);
+}
+
+// The character, word or part at a hit, by the selection's unit.
+static void find_unit_at_hit(const MarkdownPreview &preview, const MarkdownHit &hit, MarkdownTextPlace &start, MarkdownTextPlace &end)
+{
+    start = end = hit.place;
+    if (preview.selection_unit == MarkdownSelectionUnit::Word) {
+        start.character = hit.word_start;
+        end.character = hit.word_end;
+    } else if (preview.selection_unit == MarkdownSelectionUnit::Part) {
+        start.character = 0;
+        end.character = hit.part_length;
+    }
+}
+
+// Selects from the first unit the selection started with to the one at a hit, the first staying selected whichever
+// way the mouse goes.
+static void extend_markdown_selection(MarkdownPreview &preview, const MarkdownHit &hit)
+{
+    MarkdownTextPlace start, end;
+    find_unit_at_hit(preview, hit, start, end);
+    if (is_text_place_before(start, preview.unit_start)) {
+        preview.selection_anchor = preview.unit_end;
+        preview.selection_end = start;
+    } else {
+        preview.selection_anchor = preview.unit_start;
+        preview.selection_end = end;
+    }
+    preview.viewport()->update();
+}
+
+// The left button going down, once, twice or three times, selects the character, word or part at a point and starts a
+// drag. With Shift, the selection keeps its anchor and ends there. Returns the hit.
+static MarkdownHit start_markdown_selection(MarkdownPreview &preview, QPointF point, MarkdownSelectionUnit unit, bool is_extending)
+{
+    MarkdownHit hit = find_text_hit_at(preview, point);
+    preview.selection_unit = unit;
+    preview.is_selecting = true;
+    if (is_extending)
+        preview.unit_start = preview.unit_end = preview.selection_anchor;
+    else
+        find_unit_at_hit(preview, hit, preview.unit_start, preview.unit_end);
+    extend_markdown_selection(preview, hit);
+    return hit;
 }
 
 // Puts the selected text on the clipboard, gathered by drawing the selected leaves into a 1-pixel image.
@@ -1978,32 +2461,220 @@ static void select_all_markdown(MarkdownPreview &preview)
     preview.viewport()->update();
 }
 
-// The left button selects from where it's pressed to where the mouse is. With Shift, it moves the selection's end.
+// Copies a code block's lines, with line breaks between them, and shows its copy button's check mark for a while.
+static void copy_code_block(MarkdownPreview &preview, uint32_t block)
+{
+    const MarkdownBlock &leaf = preview.data.blocks[block];
+    const char16_t *units = preview.document->text.units.data();
+    QString text;
+    for (uint32_t index = 0; index < leaf.lines_count; ++index) {
+        const MarkdownLine &line = preview.data.lines[leaf.lines_first + index];
+        if (index > 0)
+            text.append(u'\n');
+        text.append(QString(qsizetype(line.virtual_spaces), QChar(u' ')));
+        text.append(QStringView(units + line.start, qsizetype(line.end - line.start)));
+    }
+    QApplication::clipboard()->setText(text);
+    preview.copied_code_block = block;
+    preview.copied_timer.start(MARKDOWN_COPIED_MILLISECONDS, &preview);
+    preview.viewport()->update(code_copy_button_rect(preview, block).toAlignedRect());
+}
+
+// Scrolls a block an anchor names to the top of the view: a footnote's definition (fn-N), the first paragraph or
+// heading referring to it (fnref-N), or a heading, by GitHub's anchor for its text. Where earlier headings have the same
+// anchor, a heading's has -1, -2 and on after it.
+static void scroll_to_markdown_anchor(MarkdownPreview &preview, const QString &fragment)
+{
+    MarkdownData &data = preview.data;
+    const char16_t *units = preview.document->text.units.data();
+    QString wanted = fragment.toLower();
+    uint32_t found = NO_MARKDOWN_BLOCK;
+    bool is_number = false;
+
+    if (wanted.startsWith(QStringLiteral("fn-"))) {
+        uint32_t number = wanted.mid(3).toUInt(&is_number);
+        for (size_t order = preview.flow_end; order < preview.drawn_order.size() && found == NO_MARKDOWN_BLOCK; ++order) {
+            const MarkdownBlock &block = data.blocks[preview.drawn_order[order]];
+            if (is_number && block.kind == MarkdownBlockKind::FootnoteDefinition && block.footnote.number == number)
+                found = preview.drawn_order[order];
+        }
+    } else if (wanted.startsWith(QStringLiteral("fnref-"))) {
+        uint32_t number = wanted.mid(6).toUInt(&is_number);
+        for (size_t order = 0; is_number && order < preview.flow_end && found == NO_MARKDOWN_BLOCK; ++order) {
+            uint32_t index = preview.drawn_order[order];
+            const MarkdownBlock &block = data.blocks[index];
+            if ((block.kind != MarkdownBlockKind::Paragraph && block.kind != MarkdownBlockKind::Heading) || block.lines_count == 0)
+                continue;
+            parse_markdown_inlines(data, units, index, preview.inline_data);
+            for (const MarkdownInline &event : preview.inline_data.inlines) {
+                if (event.kind == MarkdownInlineKind::FootnoteReference && event.link == number)
+                    found = index;
+            }
+        }
+    } else {
+        // "name-2" may be the third heading named "name".
+        int dash = int(wanted.lastIndexOf(u'-'));
+        uint32_t duplicate = dash > 0 ? wanted.mid(dash + 1).toUInt(&is_number) : 0;
+        QStringView base = is_number ? QStringView(wanted).left(dash) : QStringView(wanted);
+        uint32_t base_count = 0;
+        std::vector<char16_t> text, anchor;
+        for (size_t order = 0; order < preview.flow_end && found == NO_MARKDOWN_BLOCK; ++order) {
+            uint32_t index = preview.drawn_order[order];
+            const MarkdownBlock &block = data.blocks[index];
+            if (block.kind != MarkdownBlockKind::Heading || block.lines_count == 0)
+                continue;
+            parse_markdown_inlines(data, units, index, preview.inline_data);
+            text.clear();
+            for (const MarkdownInline &event : preview.inline_data.inlines) {
+                if (event.kind == MarkdownInlineKind::Text || event.kind == MarkdownInlineKind::Code) {
+                    const char16_t *characters = preview.inline_data.text.data() + event.text_start;
+                    text.insert(text.end(), characters, characters + event.text_length);
+                }
+            }
+            anchor.clear();
+            append_markdown_heading_anchor(anchor, text.data(), uint32_t(text.size()));
+            QStringView name(anchor.data(), qsizetype(anchor.size()));
+            if (name == QStringView(wanted) && base_count == 0)
+                found = index;
+            if (is_number && name == base) {
+                if (base_count == duplicate)
+                    found = index;
+                base_count += 1;
+            }
+        }
+    }
+
+    if (found != NO_MARKDOWN_BLOCK)
+        preview.verticalScrollBar()->setValue(int(preview.places[found].top));
+}
+
+// Window.cpp opens a linked file in the editor.
+static void open_markdown_file_link(MarkdownPreview &preview, const QString &path, const QString &fragment);
+
+// Follows a link as VS Code's preview does: a target starting with '#' scrolls the preview, a URL opens in the
+// browser, and any other target is a file next to the document, which opens in the editor.
+static void follow_markdown_link(MarkdownPreview &preview, const QString &target)
+{
+    if (target.startsWith(u'#')) {
+        scroll_to_markdown_anchor(preview, QUrl::fromPercentEncoding(target.mid(1).toUtf8()));
+        return;
+    }
+
+    // A URL's scheme is letters and dashes before a colon, more than one letter, since one is a Windows drive.
+    int colon = int(target.indexOf(u':'));
+    bool is_url = colon > 1;
+    for (int index = 0; is_url && index < colon; ++index)
+        is_url = target[index].isLetter() || target[index] == u'-';
+    if (is_url) {
+        QDesktopServices::openUrl(QUrl(target));
+        return;
+    }
+
+    int hash = int(target.indexOf(u'#'));
+    QString path = QUrl::fromPercentEncoding(target.left(hash).toUtf8());
+    open_markdown_file_link(preview, path, hash >= 0 ? target.mid(hash + 1) : QString());
+}
+
 void MarkdownPreview::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() != Qt::LeftButton || !document || drawn_order.empty())
         return;
-    MarkdownTextPlace place = find_text_place_at(*this, event->position());
-    if (!(event->modifiers() & Qt::ShiftModifier))
-        selection_anchor = place;
-    selection_end = place;
-    is_selecting = true;
-    viewport()->update();
+    QPointF point = event->position();
+
+    // A code block's copy button copies it.
+    if (hovered_block != NO_MARKDOWN_BLOCK && data.blocks[hovered_block].kind == MarkdownBlockKind::CodeBlock &&
+        code_copy_button_rect(*this, hovered_block).contains(point)) {
+        copy_code_block(*this, hovered_block);
+        return;
+    }
+
+    // A press soon after a double click, near it, is a triple click.
+    bool is_triple_click = event->timestamp() - double_click_time < ulong(QApplication::doubleClickInterval()) &&
+                           (point - double_click_point).manhattanLength() < 5;
+    bool is_extending = (event->modifiers() & Qt::ShiftModifier) && !is_triple_click;
+    MarkdownSelectionUnit unit = is_triple_click ? MarkdownSelectionUnit::Part : MarkdownSelectionUnit::Character;
+    MarkdownHit hit = start_markdown_selection(*this, point, unit, is_extending);
+    pressed_link_target = hit.link_part != UINT64_MAX && !is_extending ? hit_link_target : QString();
 }
 
+// A double click selects the word there. The window's filter sees it first, and goes to its line in the editor.
+void MarkdownPreview::mouseDoubleClickEvent(QMouseEvent *event)
+{
+    if (event->button() != Qt::LeftButton || !document || drawn_order.empty())
+        return;
+    double_click_time = event->timestamp();
+    double_click_point = event->position();
+    start_markdown_selection(*this, event->position(), MarkdownSelectionUnit::Word, false);
+}
+
+// A drag moves the selection's end, scrolling while it's above or below the view. Otherwise the mouse hovers.
 void MarkdownPreview::mouseMoveEvent(QMouseEvent *event)
 {
-    if (!is_selecting || drawn_order.empty())
+    mouse_point = event->position();
+    is_mouse_over = true;
+    if (!is_selecting) {
+        update_markdown_hover(*this);
         return;
-    MarkdownTextPlace place = find_text_place_at(*this, event->position());
-    if (place.part == selection_end.part && place.character == selection_end.character)
+    }
+    if (!document || drawn_order.empty())
         return;
-    selection_end = place;
-    viewport()->update();
+    extend_markdown_selection(*this, find_text_hit_at(*this, mouse_point));
+    if ((mouse_point.y() < 0 || mouse_point.y() >= viewport()->height()) && !drag_scroll_timer.isActive())
+        drag_scroll_timer.start(16, this);
 }
 
+// The button coming up ends the drag, and follows the link it went down on when nothing was selected.
 void MarkdownPreview::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (event->button() == Qt::LeftButton)
-        is_selecting = false;
+    if (event->button() != Qt::LeftButton)
+        return;
+    is_selecting = false;
+    drag_scroll_timer.stop();
+    QString target = pressed_link_target;
+    pressed_link_target.clear();
+    bool is_selected = selection_anchor.part != selection_end.part || selection_anchor.character != selection_end.character;
+    if (!target.isEmpty() && !is_selected && document) {
+        MarkdownHit hit = find_text_hit_at(*this, event->position());
+        if (hit.link_part != UINT64_MAX && hit_link_target == target)
+            follow_markdown_link(*this, target);
+    }
+    update_markdown_hover(*this);
+}
+
+// Copy and Select All, as a browser's menu has them.
+void MarkdownPreview::contextMenuEvent(QContextMenuEvent *event)
+{
+    QMenu menu(this);
+    QAction *copy = menu.addAction(QStringLiteral("Copy"));
+    copy->setEnabled(selection_anchor.part != selection_end.part || selection_anchor.character != selection_end.character);
+    QAction *select_all = menu.addAction(QStringLiteral("Select All"));
+    QAction *chosen = menu.exec(event->globalPos());
+    if (chosen == copy)
+        copy_markdown_selection(*this);
+    else if (chosen == select_all)
+        select_all_markdown(*this);
+}
+
+// A browser's keys: Home and End go to the top and the bottom, Space and Shift with it a page down and up. The arrows
+// and the page keys scroll as the scroll area has them.
+void MarkdownPreview::keyPressEvent(QKeyEvent *event)
+{
+    QScrollBar *bar = verticalScrollBar();
+    bool is_shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+    switch (event->key()) {
+        case Qt::Key_Home: bar->triggerAction(QAbstractSlider::SliderToMinimum); break;
+        case Qt::Key_End: bar->triggerAction(QAbstractSlider::SliderToMaximum); break;
+        case Qt::Key_Space: bar->triggerAction(is_shift ? QAbstractSlider::SliderPageStepSub : QAbstractSlider::SliderPageStepAdd); break;
+        default: QAbstractScrollArea::keyPressEvent(event); break;
+    }
+}
+
+// The mouse leaving the viewport takes the hover with it. The scroll area doesn't pass that event on by itself.
+bool MarkdownPreview::viewportEvent(QEvent *event)
+{
+    if (event->type() == QEvent::Leave) {
+        is_mouse_over = false;
+        update_markdown_hover(*this);
+    }
+    return QAbstractScrollArea::viewportEvent(event);
 }
