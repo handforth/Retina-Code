@@ -63,6 +63,18 @@ struct MarkdownPlacing {
     MarkdownBlockKind last_child_kind;
 };
 
+// A place in the preview's text: a part of a leaf's text, and a character in it. A part is a heading's or paragraph's
+// text, a table cell or a code line, laid out on its own. part holds the leaf's index in the drawn order in its high 32
+// bits and the part's number in the leaf in its low ones, so places compare in reading order.
+struct MarkdownTextPlace {
+    uint64_t part;
+    int character;
+};
+
+// What drawing a leaf's text parts does besides drawing them: nothing, find the character at a point, or copy the
+// selected text.
+enum class MarkdownTextPass : uint8_t { Draw, HitTest, Copy };
+
 struct MarkdownPreview final : QAbstractScrollArea {
     MarkdownPreview();
     ~MarkdownPreview() override;
@@ -83,12 +95,28 @@ struct MarkdownPreview final : QAbstractScrollArea {
     uint32_t caret_line = NO_POSITION;       // the editor caret's line, marked in the margin
     QBasicTimer measure_timer;               // measures the leaves not yet measured, a little at a time
 
+    // The text selected, from where the left button was pressed to where the mouse is. Equal ends select nothing.
+    MarkdownTextPlace selection_anchor = {}, selection_end = {};
+    bool is_selecting = false;               // the left button is held down, moving the selection's end
+
+    // The text part being drawn, and what else the drawing does: a hit test finds the place at hit_point, the last part
+    // at or before it in reading order; copying adds the selected text to copied_text.
+    uint64_t drawn_part = 0;
+    MarkdownTextPass text_pass = MarkdownTextPass::Draw;
+    QPointF hit_point;
+    MarkdownTextPlace hit_place = {};
+    float hit_part_top = 0;
+    QString copied_text;
+    uint64_t last_copied_part = 0;
+    float last_copied_top = 0;
+
     // How it looks: from the theme, the appearance and the editor's font size.
     const Theme *theme = nullptr;
     TextAppearance appearance;
     float font_size = 14;                    // the body text's, in pixels
     QFont body_font, code_font;
     QColor paper_color, text_color, muted_color, border_color, code_background_color, link_color;
+    QTextCharFormat selected_format;         // the theme's selection colors
     float no_break_space_width = 0;          // the body font's, which images and padding widen
 
     // Scratch for the leaf being laid out.
@@ -115,6 +143,9 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
     void timerEvent(QTimerEvent *event) override;
     void scrollContentsBy(int dx, int dy) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
 };
 
 MarkdownPreview::MarkdownPreview()
@@ -122,6 +153,7 @@ MarkdownPreview::MarkdownPreview()
     setFrameStyle(QFrame::NoFrame);
     setFocusPolicy(Qt::StrongFocus);
     viewport()->setAttribute(Qt::WA_OpaquePaintEvent);    // every pixel is drawn, so a scroll can move them
+    viewport()->setCursor(Qt::IBeamCursor);
     verticalScrollBar()->setSingleStep(20);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 }
@@ -162,13 +194,16 @@ static QColor alert_color(const MarkdownPreview &preview, MarkdownAlert alert)
 }
 
 // The preview takes the editor's theme, appearance and font size. Its text is the interface's font at 7/6 of the
-// editor's size, 14 px at the default 12, and its code the editor's font. Both ask for vertical hinting, which draws
-// them with DirectWrite, as the editor's text is, color emoji included.
+// editor's size, 14 px at the default 12, and its code the editor's font, the family named or the editor's default
+// when the name is empty. Both ask for vertical hinting, which draws them with DirectWrite, as the editor's text is,
+// color emoji included.
 static void apply_markdown_style(MarkdownPreview &preview, const Theme &theme, const TextAppearance &appearance, int editor_font_size,
                                  const QString &code_family)
 {
     float size = std::round(editor_font_size * 7.0f / 6.0f);
-    bool is_resized = size != preview.font_size || code_family != preview.code_font.family();
+    QFont code = editor_code_font(code_family);
+    code.setPixelSize(int(std::round(size * MARKDOWN_CODE_SIZE)));
+    bool is_resized = size != preview.font_size || code != preview.code_font;
     preview.theme = &theme;
     preview.appearance = appearance;
     preview.font_size = size;
@@ -176,10 +211,7 @@ static void apply_markdown_style(MarkdownPreview &preview, const Theme &theme, c
     preview.body_font = QApplication::font();
     preview.body_font.setPixelSize(int(size));
     preview.body_font.setHintingPreference(QFont::PreferVerticalHinting);
-    preview.code_font = QFont(code_family);
-    preview.code_font.setStyleHint(QFont::Monospace);
-    preview.code_font.setPixelSize(int(std::round(size * MARKDOWN_CODE_SIZE)));
-    preview.code_font.setHintingPreference(QFont::PreferVerticalHinting);
+    preview.code_font = code;
 
     Col32 paper = theme.paper, ink = theme.ink[size_t(Ink::Text)];
     preview.paper_color = appearance_color(theme, appearance, paper);
@@ -188,6 +220,10 @@ static void apply_markdown_style(MarkdownPreview &preview, const Theme &theme, c
     preview.border_color = appearance_color(theme, appearance, BlendColor(paper, ink, 18));
     preview.code_background_color = appearance_color(theme, appearance, BlendColor(paper, ink, 7));
     preview.link_color = alert_color(preview, MarkdownAlert::Note);    // GitHub's link blue
+    preview.selected_format = QTextCharFormat();
+    preview.selected_format.setBackground(appearance_color(theme, appearance, theme.selection));
+    if (ColorAlpha(theme.selectionText))
+        preview.selected_format.setForeground(appearance_color(theme, appearance, theme.selectionText));
     preview.no_break_space_width = float(QFontMetricsF(preview.body_font).horizontalAdvance(QChar(0x00A0)));
 
     if (is_resized) {
@@ -556,6 +592,78 @@ static void build_display_text(MarkdownPreview &preview, uint32_t base_style)
 // Laying out and drawing leaves.
 //
 
+static bool is_text_place_before(MarkdownTextPlace first, MarkdownTextPlace second)
+{
+    return first.part < second.part || (first.part == second.part && first.character < second.character);
+}
+
+// A text part of the leaf being drawn, laid out in preview.layout, drawn at origin with its selected characters. A hit
+// test takes it when it starts at or before the point, in a row below the part taken last or left of the point; copying
+// adds its selected text, after a tab when it's in the same row as the part before, a line break when it's in the same
+// leaf, and a blank line when it isn't.
+static void draw_text_part(MarkdownPreview &preview, QPainter &painter, QPointF origin)
+{
+    QTextLayout &layout = preview.layout;
+    uint64_t part = preview.drawn_part;
+    preview.drawn_part += 1;
+    int length = int(layout.text().size());
+
+    // The selected characters: all of them in a part between the selection's ends, from or to the end's character in
+    // a part holding one.
+    MarkdownTextPlace start = preview.selection_anchor, end = preview.selection_end;
+    if (is_text_place_before(end, start)) {
+        start = preview.selection_end;
+        end = preview.selection_anchor;
+    }
+    bool is_selected = part >= start.part && part <= end.part;
+    int from = part == start.part ? qMin(start.character, length) : 0;
+    int to = part == end.part ? qMin(end.character, length) : length;
+
+    if (is_selected && to > from) {
+        QList<QTextLayout::FormatRange> selections = {{from, to - from, preview.selected_format}};
+        layout.draw(&painter, origin, selections);
+    } else {
+        layout.draw(&painter, origin);
+    }
+
+    if (preview.text_pass == MarkdownTextPass::HitTest) {
+        QPointF point = preview.hit_point - origin;
+        bool is_new_row = float(origin.y()) > preview.hit_part_top;
+        if (point.y() >= 0 && (is_new_row || point.x() >= 0)) {
+            int line_number = 0;
+            for (int number = 1; number < layout.lineCount(); ++number) {
+                if (layout.lineAt(number).y() <= point.y())
+                    line_number = number;
+            }
+            QTextLine line = layout.lineAt(line_number);
+            preview.hit_place = {part, line.isValid() ? line.xToCursor(point.x()) : 0};
+            preview.hit_part_top = float(origin.y());
+        }
+    }
+
+    // The copy leaves out what isn't text: the no-break spaces that hold images' places and pad inline code.
+    if (preview.text_pass == MarkdownTextPass::Copy && is_selected) {
+        QString &copied = preview.copied_text;
+        if (preview.last_copied_part != UINT64_MAX) {
+            bool is_same_leaf = part >> 32 == preview.last_copied_part >> 32;
+            if (is_same_leaf && float(origin.y()) == preview.last_copied_top)
+                copied.append(u'\t');
+            else
+                copied.append(is_same_leaf ? QStringLiteral("\n") : QStringLiteral("\n\n"));
+        }
+        const QString text = layout.text();
+        for (int index = from; index < to; ++index) {
+            QChar character = text[index];
+            if (character == QChar::LineSeparator)
+                copied.append(u'\n');
+            else if (character != QChar(0x00A0))
+                copied.append(character);
+        }
+        preview.last_copied_part = part;
+        preview.last_copied_top = float(origin.y());
+    }
+}
+
 // Lays the display text out in width, wrapping, each line at least line_height tall with the text in its middle, and
 // an image on a line sitting on its baseline and making the line taller when it must. Draws it at origin when there's
 // a painter. Returns its height.
@@ -622,7 +730,7 @@ static float lay_out_display_text(MarkdownPreview &preview, const QFont &font, f
         painter->restore();
     }
 
-    layout.draw(painter, origin);
+    draw_text_part(preview, *painter, origin);
 
     // Images: their alt text in a box until they're loaded.
     for (const MarkdownTextImage &image : preview.display_images) {
@@ -754,8 +862,10 @@ static float lay_out_code_leaf(MarkdownPreview &preview, uint32_t block, float w
             language = Language::Plain;
     }
 
+    // Each line is a text part, numbered by the line even when the lines above it aren't drawn.
     QFontMetricsF metrics(preview.code_font);
     float text_top = (line_height - float(metrics.ascent() + metrics.descent())) / 2;
+    uint64_t first_part = preview.drawn_part;
     LexState state = {};
     QList<QTextLayout::FormatRange> formats;
     QTextOption option;
@@ -784,7 +894,8 @@ static float lay_out_code_leaf(MarkdownPreview &preview, uint32_t block, float w
             text_line.setPosition(QPointF(0, text_top));
         }
         layout.endLayout();
-        layout.draw(painter, QPointF(origin.x() + padding, y));
+        preview.drawn_part = first_part + index;
+        draw_text_part(preview, *painter, QPointF(origin.x() + padding, y));
     }
     painter->restore();
     return height;
@@ -1165,6 +1276,7 @@ static void make_drawn_order(MarkdownPreview &preview)
 static void read_markdown_document(MarkdownPreview &preview)
 {
     MarkdownData &data = preview.data;
+    preview.selection_anchor = preview.selection_end = {};
     if (!preview.document) {
         data.blocks.clear();
         preview.places.clear();
@@ -1283,6 +1395,9 @@ static void update_markdown_preview(MarkdownPreview &preview, TextChange change)
         read_markdown_document(preview);
         return;
     }
+
+    // A selection's places are in the drawn order, which the edit changes.
+    preview.selection_anchor = preview.selection_end = {};
 
     // Where the view is, as a place in the source: the start of the block at its top, moved by the edit, and how far
     // into that block the view is.
@@ -1790,10 +1905,105 @@ void MarkdownPreview::paintEvent(QPaintEvent *event)
             continue;
         }
         painter.setPen(text_color);
+        drawn_part = uint64_t(order) << 32;
         lay_out_leaf(*this, index, place.width, &painter, QPointF(place.left, place.top - scroll), draw_top, draw_bottom);
     }
 
     QRect mark = caret_mark_rect(*this);
     if (mark.intersects(event->rect()))
         painter.fillRect(mark, muted_color);
+}
+
+//
+// Selecting and copying text.
+//
+
+// The place in the text at a point in the viewport, in the leaf at its height or the leaf after it when it's between
+// leaves. It runs the leaf's drawing code into a 1-pixel image, so it finds the text exactly where it's drawn.
+static MarkdownTextPlace find_text_place_at(MarkdownPreview &preview, QPointF point)
+{
+    float scroll = float(preview.verticalScrollBar()->value());
+    size_t order = find_drawn_block_at(preview, float(point.y()) + scroll);
+    while (order + 1 < preview.drawn_order.size() && !is_leaf(preview.data.blocks[preview.drawn_order[order]].kind))
+        order += 1;
+    uint32_t index = preview.drawn_order[order];
+    const MarkdownPlace &place = preview.places[index];
+
+    QImage pixel(1, 1, QImage::Format_RGB32);
+    QPainter painter(&pixel);
+    preview.text_pass = MarkdownTextPass::HitTest;
+    preview.hit_point = point;
+    preview.hit_place = {uint64_t(order) << 32, 0};
+    preview.hit_part_top = -INFINITY;
+    preview.drawn_part = uint64_t(order) << 32;
+    float view_height = float(preview.viewport()->height());
+    lay_out_leaf(preview, index, place.width, &painter, QPointF(place.left, place.top - scroll), float(point.y()) - view_height,
+                 float(point.y()));
+    preview.text_pass = MarkdownTextPass::Draw;
+    return preview.hit_place;
+}
+
+// Puts the selected text on the clipboard, gathered by drawing the selected leaves into a 1-pixel image.
+static void copy_markdown_selection(MarkdownPreview &preview)
+{
+    MarkdownTextPlace anchor = preview.selection_anchor, end = preview.selection_end;
+    if (preview.drawn_order.empty() || (anchor.part == end.part && anchor.character == end.character))
+        return;
+
+    QImage pixel(1, 1, QImage::Format_RGB32);
+    QPainter painter(&pixel);
+    preview.text_pass = MarkdownTextPass::Copy;
+    preview.last_copied_part = UINT64_MAX;
+    size_t first = size_t(qMin(anchor.part, end.part) >> 32);
+    size_t last = qMin(size_t(qMax(anchor.part, end.part) >> 32), preview.drawn_order.size() - 1);
+    for (size_t order = first; order <= last; ++order) {
+        uint32_t index = preview.drawn_order[order];
+        if (!is_leaf(preview.data.blocks[index].kind))
+            continue;
+        const MarkdownPlace &place = preview.places[index];
+        preview.drawn_part = uint64_t(order) << 32;
+        lay_out_leaf(preview, index, place.width, &painter, QPointF(place.left, place.top), -INFINITY, INFINITY);
+    }
+    preview.text_pass = MarkdownTextPass::Draw;
+
+    // The clipboard shares the string, so the preview keeps none of it.
+    QApplication::clipboard()->setText(preview.copied_text);
+    preview.copied_text = QString();
+}
+
+static void select_all_markdown(MarkdownPreview &preview)
+{
+    preview.selection_anchor = {0, 0};
+    preview.selection_end = {UINT64_MAX, INT_MAX};
+    preview.viewport()->update();
+}
+
+// The left button selects from where it's pressed to where the mouse is. With Shift, it moves the selection's end.
+void MarkdownPreview::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() != Qt::LeftButton || !document || drawn_order.empty())
+        return;
+    MarkdownTextPlace place = find_text_place_at(*this, event->position());
+    if (!(event->modifiers() & Qt::ShiftModifier))
+        selection_anchor = place;
+    selection_end = place;
+    is_selecting = true;
+    viewport()->update();
+}
+
+void MarkdownPreview::mouseMoveEvent(QMouseEvent *event)
+{
+    if (!is_selecting || drawn_order.empty())
+        return;
+    MarkdownTextPlace place = find_text_place_at(*this, event->position());
+    if (place.part == selection_end.part && place.character == selection_end.character)
+        return;
+    selection_end = place;
+    viewport()->update();
+}
+
+void MarkdownPreview::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::LeftButton)
+        is_selecting = false;
 }

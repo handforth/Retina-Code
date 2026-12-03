@@ -4467,15 +4467,19 @@ static void apply_appearance(TextView &view, const Theme &theme, const TextAppea
     view.viewport()->update();
 }
 
-// The editor's font: Consolas on Windows, with only vertical hinting so small sizes keep their fractional advances.
-// The editor font when the settings name none: Consolas on Windows, the system's monospaced font elsewhere.
-static QFont default_code_font()
+// The editor's font in a family, or when the family is empty in Consolas on Windows and the system's monospaced font
+// elsewhere. On Windows it asks for only vertical hinting, which draws it anti-aliased with DirectWrite and keeps small
+// sizes' fractional advances. The Markdown preview's code uses it too.
+static QFont editor_code_font(const QString &family)
 {
     QFont code = QFontDatabase::systemFont(QFontDatabase::FixedFont);
 #ifdef Q_OS_WIN
     code.setFamily(QStringLiteral("Consolas"));
     code.setHintingPreference(QFont::PreferVerticalHinting);
 #endif
+    if (!family.isEmpty())
+        code.setFamily(family);
+    code.setStyleHint(QFont::Monospace);
     return code;
 }
 
@@ -4483,10 +4487,7 @@ static QFont default_code_font()
 // line_height percent of the font's line spacing tall.
 static void apply_font(TextView &view, const QString &family, int pixels, int line_height)
 {
-    QFont code = default_code_font();
-    if (!family.isEmpty())
-        code.setFamily(family);
-    code.setStyleHint(QFont::Monospace);
+    QFont code = editor_code_font(family);
     code.setPixelSize(pixels);
     int extra = qRound(QFontMetricsF(code).lineSpacing() * (line_height - 100) / 100);
     if (code == view.code_font && extra == view.extra_line_height)

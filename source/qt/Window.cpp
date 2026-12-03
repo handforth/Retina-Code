@@ -2328,9 +2328,7 @@ static void show_settings_window(EditorWindow &window)
     font_picker->setFontFilters(QFontComboBox::MonospacedFonts);
     font_picker->setEditable(false);
     font_picker->setAccessibleName(QStringLiteral("Font"));
-    QFont shown_font = default_code_font();
-    if (!editor_settings.font_name.empty())
-        shown_font.setFamily(QString::fromStdString(editor_settings.font_name));
+    QFont shown_font = editor_code_font(QString::fromStdString(editor_settings.font_name));
     font_picker->setCurrentFont(shown_font);
     QCheckBox *monospaced_box = new QCheckBox(QStringLiteral("&Monospaced only"));
     monospaced_box->setChecked(true);
@@ -2563,16 +2561,14 @@ void SettingsWindow::search_changed(const QString &text)
 void SettingsWindow::font_chosen()
 {
     QString family = font_picker->currentFont().family();
-    editor_settings.font_name = family == default_code_font().family() ? std::string() : family.toStdString();
+    editor_settings.font_name = family == editor_code_font(QString()).family() ? std::string() : family.toStdString();
     controls_changed();
 }
 
 // The font box lists monospaced fonts or every font, still showing the font in use when it's listed.
 void SettingsWindow::monospaced_toggled(bool only_monospaced)
 {
-    QFont shown = default_code_font();
-    if (!editor_settings.font_name.empty())
-        shown.setFamily(QString::fromStdString(editor_settings.font_name));
+    QFont shown = editor_code_font(QString::fromStdString(editor_settings.font_name));
     font_picker->setFontFilters(only_monospaced ? QFontComboBox::MonospacedFonts : QFontComboBox::AllFonts);
     font_picker->setCurrentFont(shown);
 }
@@ -3234,6 +3230,16 @@ static EditorWindow *restore_session()
 // The Edit menu acts on the output pane, with its own functions, while the pane has focus.
 static void run_edit_menu_command(EditorWindow &window, EditCommand command)
 {
+    // A preview with focus copies its selected text and selects all of it.
+    MarkdownPreview *preview = dynamic_cast<MarkdownPreview *>(window.focusWidget());
+    if (preview) {
+        if (command == EditCommand::Copy)
+            copy_markdown_selection(*preview);
+        else if (command == EditCommand::SelectAll)
+            select_all_markdown(*preview);
+        return;
+    }
+
     QPlainTextEdit *output = qobject_cast<QPlainTextEdit *>(window.focusWidget());
     if (!output) {
         if (active_view(window))
