@@ -5276,9 +5276,12 @@ void TextView::inputMethodEvent(QInputMethodEvent *event)
 // QPlainTextEdit::inputMethodQuery and QWidgetTextControl's. Rectangles are in the widget's coordinates.
 QVariant TextView::inputMethodQuery(Qt::InputMethodQuery query) const
 {
-    // Measuring the caret lays its line out, which Qt's const query did as well.
+    // Measuring the caret lays its line out, which Qt's const query did as well. Qt can ask while an edit is being
+    // taken up, when scrolling to fit fewer lines moves the view, before the editing code has put the caret back in the
+    // text, so the caret and anchor are taken within the text.
     TextView &view = const_cast<TextView &>(*this);
-    uint32_t line = caret_line(view);
+    uint32_t caret = qMin(view.caret, text_length(view)), anchor = qMin(view.anchor, text_length(view));
+    uint32_t line = line_of_offset(view.text, caret);
     uint32_t start = line_start(view, line);
     QPointF offset = content_offset(view) + QPointF(viewport()->pos());
     const char16_t *units = view.text.units.data();
@@ -5292,34 +5295,34 @@ QVariant TextView::inputMethodQuery(Qt::InputMethodQuery query) const
         case Qt::ImReadOnly:
             return false;
         case Qt::ImCursorRectangle:
-            return caret_rect_in_content(view, view.caret).translated(offset);
+            return caret_rect_in_content(view, caret).translated(offset);
         case Qt::ImAnchorRectangle:
-            return caret_rect_in_content(view, view.anchor).translated(offset);
+            return caret_rect_in_content(view, anchor).translated(offset);
         case Qt::ImFont:
             return view.code_font;
         case Qt::ImCursorPosition:
-            return int(view.caret - start);
+            return int(caret - start);
         case Qt::ImAnchorPosition:
-            return int(view.anchor) - int(start);
+            return int(anchor) - int(start);
         case Qt::ImAbsolutePosition:
-            return int(view.caret);
+            return int(caret);
         case Qt::ImSurroundingText:
             return qstring_of(line_text(view.text, line));
         case Qt::ImCurrentSelection:
-            return qstring_of(std::u16string_view(units + selection_start(view), selection_end(view) - selection_start(view)));
+            return qstring_of(std::u16string_view(units + qMin(caret, anchor), qMax(caret, anchor) - qMin(caret, anchor)));
 
         // Qt gives 1024 units or more around the caret, in whole lines.
         case Qt::ImTextBeforeCursor: {
             uint32_t first = line;
-            while (first > 0 && view.caret - line_start(view, first) < 1024)
+            while (first > 0 && caret - line_start(view, first) < 1024)
                 first -= 1;
-            return qstring_of(std::u16string_view(units + line_start(view, first), view.caret - line_start(view, first)));
+            return qstring_of(std::u16string_view(units + line_start(view, first), caret - line_start(view, first)));
         }
         case Qt::ImTextAfterCursor: {
             uint32_t last = line;
-            while (last + 1 < line_count(view) && line_end(view, last) - view.caret < 1024)
+            while (last + 1 < line_count(view) && line_end(view, last) - caret < 1024)
                 last += 1;
-            return qstring_of(std::u16string_view(units + view.caret, line_end(view, last) - view.caret));
+            return qstring_of(std::u16string_view(units + caret, line_end(view, last) - caret));
         }
 
         default:
