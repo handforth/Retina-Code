@@ -1715,15 +1715,105 @@ static void copy_selection(TextView &view)
     start_flash(view, false);
 }
 
-// Pastes the way the editor's other edits work: one undo step that starts at the caret.
+// Window.cpp saves a document that has no file yet, asking where. Says whether it saved.
+static bool save_new_document(TextView &view);
+
+static bool is_image_file(const QString &path)
+{
+    static const char *const EXTENSIONS[] = {"png", "jpg", "jpeg", "gif", "bmp", "svg", "webp"};
+    QString extension = QFileInfo(path).suffix().toLower();
+    for (const char *each : EXTENSIONS) {
+        if (extension == QLatin1String(each))
+            return true;
+    }
+    return false;
+}
+
+// A path in a folder that no file has: the name itself, or with -1, -2 and on before its extension.
+static QString find_unused_path(const QString &folder, const QString &name)
+{
+    QFileInfo info(name);
+    QString path = folder + u'/' + name;
+    for (int number = 1; QFileInfo::exists(path); ++number)
+        path = folder + u'/' + info.completeBaseName() + u'-' + QString::number(number) + (info.suffix().isEmpty() ? QString() : u'.' + info.suffix());
+    return path;
+}
+
+// In a Markdown document, links images at the selection, each on its own line, as one undo step: image data saved as
+// image.png in the document's folder, and image files, linked where they are when they're in the folder or under it,
+// or copied into it first, numbered when the name is taken. A document with no file yet is saved first, so it has a
+// folder. Says whether it linked any.
+static bool link_images(TextView &view, const QStringList &paths, const QImage &image)
+{
+    if (view.document.text.language != Language::Markdown)
+        return false;
+    bool has_image = !image.isNull();
+    for (const QString &path : paths)
+        has_image = has_image || is_image_file(path);
+    if (!has_image || (view.document.file_path.isEmpty() && !save_new_document(view)))
+        return false;
+
+    QDir folder = QFileInfo(view.document.file_path).absoluteDir();
+    QStringList targets;
+    if (!image.isNull()) {
+        QString target = find_unused_path(folder.path(), QStringLiteral("image.png"));
+        if (image.save(target, "PNG"))
+            targets.append(target);
+    }
+    for (const QString &path : paths) {
+        if (!is_image_file(path))
+            continue;
+        QString relative = folder.relativeFilePath(path);
+        if (!relative.startsWith(QStringLiteral("..")) && !QDir::isAbsolutePath(relative)) {
+            targets.append(path);
+            continue;
+        }
+        QString target = find_unused_path(folder.path(), QFileInfo(path).fileName());
+        if (QFile::copy(path, target))
+            targets.append(target);
+    }
+    if (targets.isEmpty())
+        return false;
+
+    QString links;
+    for (const QString &target : targets) {
+        if (!links.isEmpty())
+            links += u'\n';
+        links += QStringLiteral("![](") + QString::fromLatin1(QUrl::toPercentEncoding(folder.relativeFilePath(target), "/")) + u')';
+    }
+    begin_undo_group(view.text, view.caret);
+    insert_at_selection(view, view_of(links));
+    end_undo_group(view.text);
+    react_to_text_change(view);
+    return true;
+}
+
+// Pastes the way the editor's other edits work: one undo step that starts at the caret. In Markdown, pasted images and
+// image files become links, and a URL pasted over selected text links it, as GitHub's editor does.
 static void paste(TextView &view)
 {
     const QMimeData *mime = QApplication::clipboard()->mimeData();
+    QStringList paths;
+    for (int index = 0; mime && index < mime->urls().size(); ++index) {
+        if (mime->urls()[index].isLocalFile())
+            paths.append(mime->urls()[index].toLocalFile());
+    }
+    QImage image = mime && mime->hasImage() && paths.isEmpty() ? qvariant_cast<QImage>(mime->imageData()) : QImage();
+    if (link_images(view, paths, image))
+        return;
+
     QString pasted = mime ? mime->text() : QString();
     if (pasted.isEmpty())
         return;
 
     normalize_line_breaks(pasted);
+    bool is_url = (pasted.startsWith(QStringLiteral("http://")) || pasted.startsWith(QStringLiteral("https://"))) && !pasted.contains(u' ') &&
+                  !pasted.contains(u'\n');
+    if (is_url && view.caret != view.anchor && view.document.text.language == Language::Markdown) {
+        uint32_t start = selection_start(view);
+        QString selected = qstring_of(std::u16string_view(view.text.units.data() + start, selection_end(view) - start));
+        pasted = u'[' + selected + QStringLiteral("](") + pasted + u')';
+    }
 
     begin_undo_group(view.text, view.caret);
     insert_at_selection(view, view_of(pasted));

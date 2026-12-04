@@ -7,6 +7,8 @@
 
 #include <QDesktopServices>
 
+#include "MarkdownImages.cpp"
+
 // Visual Studio Code's Markdown preview style, from its markdown.css and its webviews' default style, in its CSS
 // pixels: they're for 14 px text, and grow with the preview's font size as a browser's zoom grows them.
 static const float MARKDOWN_SIDE_PADDING = 52;           // html's and body's 26 px each
@@ -45,6 +47,8 @@ struct MarkdownPlace {
     float height;
     uint32_t number;
     bool is_measured;
+    bool is_hidden;              // inside a closed <details>, taking no room
+    bool is_details_toggled;     // an HTML block's <details>, clicked open or closed from how its tag has it
 };
 
 // A link in the text being laid out: its characters, and its target among the inline links.
@@ -53,13 +57,19 @@ struct MarkdownTextLink {
     uint32_t link;
 };
 
-// An image in the text being laid out: the character holding its place, its size, its target among the inline links,
-// and its alt text in image_alts.
+// An image in the text being laid out: the character holding its place, its size, its entry among the images, or
+// NO_IMAGE when it shows its alt text, and that text in image_alts.
 struct MarkdownTextImage {
     int position;
     float width, height;
-    uint32_t link;
+    uint32_t image;
     int alt_start, alt_length;
+};
+
+// Where an image was drawn in a preview's viewport, so its next frame or its pixels arriving draw only there.
+struct MarkdownDrawnImage {
+    uint32_t image;
+    QRect rect;
 };
 
 // Inline code or a key in the text being laid out, drawn on a box with rounded corners, its padding included.
@@ -87,7 +97,18 @@ struct MarkdownTextPlace {
 
 // What drawing a leaf's text parts does besides drawing them: nothing, find the character at a point, or copy the
 // selected text.
-enum class MarkdownTextPass : uint8_t { Draw, HitTest, Copy };
+enum class MarkdownTextPass : uint8_t { Draw, HitTest, Copy, Search };
+
+// A search of the preview's text, part by part: what it looks for and from where, and what it finds. A match after
+// from, or the last one before it searching backwards, wrapping round to the first or last; part UINT64_MAX for none.
+struct MarkdownSearch {
+    const QRegularExpression *expression;
+    MarkdownTextPlace from, selection_start, selection_end;
+    bool is_backwards;
+    uint32_t count, selected_number;     // the matches, and which of them is the selection, from 1, or 0
+    MarkdownTextPlace found_start, found_end;
+    MarkdownTextPlace first_start, first_end, last_start, last_end;
+};
 
 // What a hit test finds at a point: the place in the text nearest it, whether the point is on the text itself, the word
 // and the part holding that place, and the link the point is on, its part UINT64_MAX when there's none.
@@ -156,6 +177,8 @@ struct MarkdownPreview final : QAbstractScrollArea {
     QPointF hit_point;
     MarkdownHit hit = {};
     QString hit_link_target;
+    MarkdownSearch search = {};
+    const QRegularExpression *find_expression = nullptr;    // the find bar's, whose matches are highlighted, or null
     QString copied_text;
     uint64_t last_copied_part = 0;
     float last_copied_top = 0;
@@ -168,7 +191,10 @@ struct MarkdownPreview final : QAbstractScrollArea {
     QColor paper_color, text_color, muted_color, border_color, code_background_color, link_color;
     QColor code_border_color, inline_code_color, quote_bar_color, header_border_color;
     QTextCharFormat selected_format;         // the theme's selection colors
+    QTextCharFormat matched_format;          // a find match's, the selection's color halfway to the paper, as the editor's
     float no_break_space_width = 0;          // the body font's, which images and padding widen
+    float display_width = 0;                 // the width of the text being built, which images shrink to fit
+    std::vector<MarkdownDrawnImage> drawn_images;
 
     // Scratch for the leaf being laid out.
     MarkdownInlineData inline_data;
@@ -188,6 +214,9 @@ struct MarkdownPreview final : QAbstractScrollArea {
     std::vector<MarkdownBlock> old_blocks;
     std::vector<MarkdownPlace> old_places;
     std::vector<MarkdownPlacing> placing_stack;
+    uint32_t placing_details_depth = 0;      // the <details> open in the source while placing
+    uint32_t placing_hidden_depth = 0;       // the depth of the closed one hiding what's placed, or 0
+    bool is_details_open = false;            // the HTML block being laid out opens an open <details>
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -203,8 +232,12 @@ protected:
     bool viewportEvent(QEvent *event) override;
 };
 
+// Every preview, which the images' workers' results reach.
+static std::vector<MarkdownPreview *> markdown_previews;
+
 MarkdownPreview::MarkdownPreview()
 {
+    markdown_previews.push_back(this);
     setFrameStyle(QFrame::NoFrame);
     setFocusPolicy(Qt::StrongFocus);
     viewport()->setAttribute(Qt::WA_OpaquePaintEvent);    // every pixel is drawn, so a scroll can move them
@@ -293,6 +326,8 @@ static void apply_markdown_style(MarkdownPreview &preview, const Theme &theme, c
     preview.header_border_color = appearance_color(theme, appearance, BlendColor(paper, ink, 69));
     preview.link_color = alert_color(preview, MarkdownAlert::Note);    // GitHub's link blue
     preview.selected_format = QTextCharFormat();
+    preview.matched_format = QTextCharFormat();
+    preview.matched_format.setBackground(appearance_color(theme, appearance, BlendColor(theme.paper, theme.selection, 50)));
     preview.selected_format.setBackground(appearance_color(theme, appearance, theme.selection));
     if (ColorAlpha(theme.selectionText))
         preview.selected_format.setForeground(appearance_color(theme, appearance, theme.selectionText));
@@ -428,17 +463,69 @@ static uint32_t add_display_link(MarkdownPreview &preview, const char16_t *desti
     return uint32_t(inlines.links.size() - 1);
 }
 
-// An image's place: a spacer as wide as the image. Until the image is loaded, it's its alt text in a box.
-static void add_display_image(MarkdownPreview &preview, uint32_t link, int alt_start, int alt_length, float width, float height)
+// An image's place: a spacer as wide as the image, in the link around it when there is one. The image is its link's
+// destination: a URL, a github.com "blob" URL being its raw file as on GitHub, or a file relative to the document's
+// folder. Its size is the one the HTML gives, in CSS pixels, or its own, an attribute giving one side scaling the
+// other, shrunk to the text's width with its shape kept. Until its size is known, and when it can't be read, it's its
+// alt text in a box.
+static void add_display_image(MarkdownPreview &preview, const MarkdownDisplayState &state, uint32_t link, int alt_start, int alt_length, float width,
+                              float height)
 {
-    if (width <= 0) {
+    const MarkdownLinkTarget &target = preview.inline_data.links[link];
+    QString destination = QString::fromUtf16(preview.inline_data.link_text.data() + target.destination_start, qsizetype(target.destination_length));
+    uint32_t index = NO_IMAGE;
+    if (destination.startsWith(QStringLiteral("http://")) || destination.startsWith(QStringLiteral("https://"))) {
+        if (destination.startsWith(QStringLiteral("https://github.com/")))
+            destination.replace(QStringLiteral("/blob/"), QStringLiteral("/raw/"));
+        index = find_markdown_image(destination);
+    } else if (!destination.isEmpty() && !destination.startsWith(QStringLiteral("data:")) && preview.document && !preview.document->file_path.isEmpty()) {
+        qsizetype end = 0;
+        while (end < destination.size() && destination[end] != u'?' && destination[end] != u'#')
+            end += 1;
+        QString path = QUrl::fromPercentEncoding(destination.left(end).toUtf8());
+        index = find_markdown_image(QFileInfo(preview.document->file_path).absoluteDir().absoluteFilePath(path));
+    }
+
+    const MarkdownImage *image = index != NO_IMAGE ? &image_data.images[index] : nullptr;
+    if (image && image->state != MarkdownImageState::Failed && image->natural_width > 0 && image->natural_height > 0) {
+        float natural_width = css_pixels(preview, float(image->natural_width)), natural_height = css_pixels(preview, float(image->natural_height));
+        if (width > 0 && height <= 0) {
+            height = width * natural_height / natural_width;
+        } else if (height > 0 && width <= 0) {
+            width = height * natural_width / natural_height;
+        } else if (width <= 0) {
+            width = natural_width;
+            height = natural_height;
+        }
+    }
+    if (width > preview.display_width && height > 0) {
+        height *= preview.display_width / width;
+        width = preview.display_width;
+    }
+
+    // The alt text in a box, while the size isn't known or the image can't be read.
+    if (width <= 0 || height <= 0 || (image && image->state == MarkdownImageState::Failed)) {
+        index = NO_IMAGE;
         QFontMetricsF metrics(preview.body_font);
         QString alt = preview.image_alts.mid(alt_start, alt_length);
         width = float(metrics.horizontalAdvance(alt.isEmpty() ? QStringLiteral("image") : alt)) + em(preview, 1.0f);
         height = float(metrics.height()) + em(preview, 0.5f);
     }
-    preview.display_images.push_back({int(preview.display_text.size()), width, height, link, alt_start, alt_length});
+
+    int position = int(preview.display_text.size());
+    preview.display_images.push_back({position, width, height, index, alt_start, alt_length});
     add_display_spacer(preview, width);
+    if (state.link_depth > 0)
+        preview.display_links.push_back({position, 1, state.link_stack[state.link_depth - 1]});
+}
+
+// An HTML width or height: pixels, or a percentage of the text's width. 0 when there's none.
+static float html_length(const MarkdownPreview &preview, const std::vector<char16_t> &value)
+{
+    QString text = QString::fromUtf16(value.data(), qsizetype(value.size())).trimmed();
+    bool is_percent = text.endsWith(u'%');
+    float number = (is_percent ? text.chopped(1) : text).toFloat();
+    return is_percent ? preview.display_width * number / 100 : css_pixels(preview, number);
 }
 
 // An HTML attribute's value in a tag's text, decoded, into out. Says whether the tag has it.
@@ -536,10 +623,10 @@ static void add_display_html(MarkdownPreview &preview, MarkdownDisplayState &sta
         else if (!is_closing && state.link_depth < 16 && find_html_attribute(tag, length, "href", attribute))
             state.link_stack[state.link_depth++] = add_display_link(preview, attribute.data(), uint32_t(attribute.size()));
     } else if (is_html_tag(tag, length, "summary", is_closing)) {
-        // A closed <details> shows its summary after a triangle pointing right.
-        static const QChar TRIANGLE[2] = {QChar(0x25B8), QChar(u' ')};
+        // A <details> shows its summary after a triangle, pointing right when it's closed and down when it's open.
+        QChar triangle[2] = {QChar(preview.is_details_open ? 0x25BE : 0x25B8), QChar(u' ')};
         if (!is_closing)
-            add_display_text(preview, state, TRIANGLE, 2, 0);
+            add_display_text(preview, state, triangle, 2, 0);
     } else if (is_html_tag(tag, length, "picture", is_closing)) {
         state.is_in_picture = !is_closing;
         state.has_picture_source = false;
@@ -561,13 +648,16 @@ static void add_display_html(MarkdownPreview &preview, MarkdownDisplayState &sta
         int alt_start = int(preview.image_alts.size());
         if (find_html_attribute(tag, length, "alt", attribute))
             preview.image_alts.append(QStringView(attribute.data(), qsizetype(attribute.size())));
-        add_display_image(preview, link, alt_start, int(preview.image_alts.size()) - alt_start, 0, 0);
+        float width = find_html_attribute(tag, length, "width", attribute) ? html_length(preview, attribute) : 0;
+        float height = find_html_attribute(tag, length, "height", attribute) ? html_length(preview, attribute) : 0;
+        add_display_image(preview, state, link, alt_start, int(preview.image_alts.size()) - alt_start, width, height);
     }
 }
 
 // Builds the display text, formats, links and images from the inlines just parsed into preview.inline_data.
-static void build_display_text(MarkdownPreview &preview, uint32_t base_style)
+static void build_display_text(MarkdownPreview &preview, uint32_t base_style, float width)
 {
+    preview.display_width = width;
     preview.display_text.clear();
     preview.display_formats.clear();
     preview.display_links.clear();
@@ -592,7 +682,7 @@ static void build_display_text(MarkdownPreview &preview, uint32_t base_style)
                 state.image_depth += 1;
             if (event.kind == MarkdownInlineKind::ImageEnd && --state.image_depth == 0) {
                 state.is_in_image = false;
-                add_display_image(preview, state.image_link, state.alt_start, int(preview.image_alts.size()) - state.alt_start, 0, 0);
+                add_display_image(preview, state, state.image_link, state.alt_start, int(preview.image_alts.size()) - state.alt_start, 0, 0);
             }
             continue;
         }
@@ -678,6 +768,39 @@ static int word_character_class(QChar character)
     return character.isSpace() ? 2 : 0;
 }
 
+// With the images' handling, below.
+static void run_markdown_animations();
+
+// Draws an image in a box of the viewport: its pixels once a worker has decoded them at the box's size, scaled from
+// another size meanwhile, or a tinted box until it has any. Asks for pixels at the box's size, and starts an
+// animation's frames. Notes where it's drawn, so a new frame draws only there.
+static void draw_markdown_image(MarkdownPreview &preview, QPainter &painter, uint32_t index, QRectF box)
+{
+    MarkdownImage &image = image_data.images[index];
+    qreal ratio = preview.devicePixelRatioF();
+    QSize size(qMax(1, qRound(box.width() * ratio)), qMax(1, qRound(box.height() * ratio)));
+    image.last_drawn_time = image_data.clock.elapsed();
+    preview.drawn_images.push_back({index, box.toAlignedRect()});
+
+    if (image.pixels.isNull()) {
+        painter.fillRect(box, preview.code_background_color);
+    } else {
+        painter.save();
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, image.pixels.size() != size);
+        painter.drawImage(box, image.pixels);
+        painter.restore();
+    }
+
+    // Pixels at another size are decoded again, an animation from its first frame.
+    if (image.pixels.size() != size && !image.is_decoding) {
+        delete image.animation;
+        image.animation = nullptr;
+        decode_markdown_image(index, size);
+    } else if (image.animation && !image_data.events->animation_timer.isActive()) {
+        run_markdown_animations();
+    }
+}
+
 // A text part of the leaf being drawn, laid out in preview.layout, drawn at origin with its selected characters and the
 // hovered link underlined. A hit test takes it when it starts at or before the point, in a row below the part taken
 // last or left of the point; copying adds its selected text, after a tab when it's in the same row as the part before,
@@ -701,10 +824,20 @@ static void draw_text_part(MarkdownPreview &preview, QPainter &painter, QPointF 
     int from = part == start.part ? qMin(start.character, length) : 0;
     int to = part == end.part ? qMin(end.character, length) : length;
 
+    // The find bar's matches, under the selection and a copy's flash, which fades out over it as in the editor.
+    QList<QTextLayout::FormatRange> selections;
+    int offset = 0;
+    while (preview.find_expression && preview.text_pass == MarkdownTextPass::Draw && offset < length) {
+        QRegularExpressionMatch match = preview.find_expression->match(text, offset);
+        if (!match.hasMatch())
+            break;
+        int match_start = int(match.capturedStart()), match_end = int(match.capturedEnd());
+        if (match_end > match_start)
+            selections.append({match_start, match_end - match_start, preview.matched_format});
+        offset = qMax(match_end, match_start + 1);
+    }
     if (is_selected && to > from) {
-        QList<QTextLayout::FormatRange> selections = {{from, to - from, preview.selected_format}};
-
-        // A copy's flash fades out over the selection, as in the editor.
+        selections.append({from, to - from, preview.selected_format});
         if (preview.flash_timer.isActive()) {
             qreal remaining = qMax(qreal(0), 1 - preview.flash_clock.elapsed() / qreal(FLASH_MILLISECONDS));
             QColor color = appearance_color(*preview.theme, preview.appearance, preview.theme->accents.vimFlash);
@@ -713,10 +846,11 @@ static void draw_text_part(MarkdownPreview &preview, QPainter &painter, QPointF 
             flash.setBackground(color);
             selections.append({from, to - from, flash});
         }
-        layout.draw(&painter, origin, selections);
-    } else {
-        layout.draw(&painter, origin);
     }
+    if (selections.isEmpty())
+        layout.draw(&painter, origin);
+    else
+        layout.draw(&painter, origin, selections);
 
     // The hovered link's underline, in pieces where it wraps, a pixel and a half below the baseline.
     const MarkdownHit &hover = preview.hover;
@@ -800,12 +934,52 @@ static void draw_text_part(MarkdownPreview &preview, QPainter &painter, QPointF 
     }
 }
 
+// A search pass's look at a text part: its matches counted, and the one wanted kept. Empty matches are passed over.
+static void search_text_part(MarkdownPreview &preview, const QString &text)
+{
+    MarkdownSearch &search = preview.search;
+    uint64_t part = preview.drawn_part;
+    preview.drawn_part += 1;
+    int offset = 0;
+    while (offset < int(text.size())) {
+        QRegularExpressionMatch match = search.expression->match(text, offset);
+        if (!match.hasMatch())
+            break;
+        int start = int(match.capturedStart()), end = int(match.capturedEnd());
+        offset = qMax(end, start + 1);
+        if (end == start)
+            continue;
+
+        MarkdownTextPlace match_start = {part, start}, match_end = {part, end};
+        search.count += 1;
+        if (search.count == 1) {
+            search.first_start = match_start;
+            search.first_end = match_end;
+        }
+        search.last_start = match_start;
+        search.last_end = match_end;
+        if (match_start.part == search.selection_start.part && start == search.selection_start.character && match_end.part == search.selection_end.part &&
+            end == search.selection_end.character)
+            search.selected_number = search.count;
+        bool is_before_from = is_text_place_before(match_start, search.from);
+        if (search.is_backwards ? is_before_from : !is_before_from && search.found_start.part == UINT64_MAX) {
+            search.found_start = match_start;
+            search.found_end = match_end;
+        }
+    }
+}
+
 // Lays the display text out in width, wrapping, each line at least line_height tall with the text in its middle, and
 // an image on a line sitting on its baseline and making the line taller when it must. Draws it at origin when there's
-// a painter. Returns its height.
+// a painter. Returns its height. A search pass only searches it.
 static float lay_out_display_text(MarkdownPreview &preview, const QFont &font, float line_height, float width, Qt::Alignment alignment,
                                   QPainter *painter, QPointF origin)
 {
+    if (preview.text_pass == MarkdownTextPass::Search) {
+        search_text_part(preview, preview.display_text);
+        return 0;
+    }
+
     QTextLayout &layout = preview.layout;
     layout.setText(preview.display_text);
     layout.setFont(font);
@@ -868,7 +1042,7 @@ static float lay_out_display_text(MarkdownPreview &preview, const QFont &font, f
 
     draw_text_part(preview, *painter, origin);
 
-    // Images: their alt text in a box until they're loaded.
+    // Images, or their alt text in a box.
     for (const MarkdownTextImage &image : preview.display_images) {
         QTextLine line = layout.lineForTextPosition(image.position);
         if (!line.isValid())
@@ -876,6 +1050,11 @@ static float lay_out_display_text(MarkdownPreview &preview, const QFont &font, f
         float x = float(line.cursorToX(image.position));
         float bottom = float(line.y() + line.ascent());
         QRectF box(origin.x() + x, origin.y() + bottom - image.height, image.width, image.height);
+        if (image.image != NO_IMAGE) {
+            if (preview.text_pass == MarkdownTextPass::Draw)
+                draw_markdown_image(preview, *painter, image.image, box);
+            continue;
+        }
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
         painter->setPen(QPen(preview.border_color, 1));
@@ -897,7 +1076,7 @@ static float lay_out_text_leaf(MarkdownPreview &preview, uint32_t block, float w
     const char16_t *units = preview.document->text.units.data();
     parse_markdown_inlines(preview.data, units, block, preview.inline_data);
     if (leaf.kind == MarkdownBlockKind::Heading) {
-        build_display_text(preview, 0);
+        build_display_text(preview, 0, width);
         QFont font = heading_font(preview, leaf.heading_level);
         float line_height = std::round(float(font.pixelSize()) * MARKDOWN_HEADING_LINE_HEIGHT);
         float height = lay_out_display_text(preview, font, line_height, width, Qt::AlignLeft, painter, origin);
@@ -912,7 +1091,7 @@ static float lay_out_text_leaf(MarkdownPreview &preview, uint32_t block, float w
         return height;
     }
 
-    build_display_text(preview, 0);
+    build_display_text(preview, 0, width);
 
     // A footnote's last paragraph ends with a link back to where it's referred to, as on GitHub.
     const MarkdownBlock &parent = preview.data.blocks[leaf.parent];
@@ -925,6 +1104,43 @@ static float lay_out_text_leaf(MarkdownPreview &preview, uint32_t block, float w
         add_display_text(preview, state, BACK_ARROW, 3, 0);
     }
     return lay_out_display_text(preview, preview.body_font, body_line_height(preview), width, Qt::AlignLeft, painter, origin);
+}
+
+// Whether a <details> or </details> tag starts at a '<' in the units, which end at end.
+static bool is_details_tag(const char16_t *units, uint32_t at, uint32_t end, bool &is_closing)
+{
+    is_closing = at + 1 < end && units[at + 1] == u'/';
+    uint32_t name = at + (is_closing ? 2 : 1);
+    if (name + 7 >= end)
+        return false;
+    static const char DETAILS[] = "details";
+    for (uint32_t each = 0; each < 7; ++each) {
+        if ((units[name + each] | 0x20) != char16_t(DETAILS[each]))
+            return false;
+    }
+    char16_t after = units[name + 7];
+    return after == u'>' || after == u' ' || after == u'\t' || after == u'\n' || after == u'\r' || after == u'/';
+}
+
+// Whether an HTML block opens a <details>, and whether its first one shows its contents: its open attribute, unless
+// it's been clicked the other way.
+static bool find_details_opening(const MarkdownPreview &preview, uint32_t index, bool &is_open)
+{
+    const MarkdownBlock &block = preview.data.blocks[index];
+    const char16_t *units = preview.document->text.units.data();
+    is_open = false;
+    for (uint32_t at = block.source_start; at < block.source_end && block.kind == MarkdownBlockKind::HtmlBlock; ++at) {
+        bool is_closing;
+        if (units[at] != u'<' || !is_details_tag(units, at, block.source_end, is_closing) || is_closing)
+            continue;
+        uint32_t tag_end = at;
+        while (tag_end < block.source_end && units[tag_end] != u'>')
+            tag_end += 1;
+        bool has_open = std::u16string_view(units + at, tag_end - at).find(u" open") != std::u16string_view::npos;
+        is_open = has_open != preview.places[index].is_details_toggled;
+        return true;
+    }
+    return false;
 }
 
 // An HTML block, its tags drawn as add_display_html draws them. A block that opens with align="center" or "right" is
@@ -942,7 +1158,15 @@ static float lay_out_html_leaf(MarkdownPreview &preview, uint32_t block, float w
         alignment = Qt::AlignRight;
 
     parse_markdown_inlines(preview.data, units, block, preview.inline_data);
-    build_display_text(preview, 0);
+    bool opens_details = find_details_opening(preview, block, preview.is_details_open);
+    build_display_text(preview, 0, width);
+
+    // A <details> without a <summary> shows GitHub's "Details", which opens it.
+    if (opens_details && preview.display_text.trimmed().isEmpty()) {
+        MarkdownDisplayState state = {};
+        QString details = QString(QChar(preview.is_details_open ? 0x25BE : 0x25B8)) + QStringLiteral(" Details");
+        add_display_text(preview, state, details.constData(), int(details.size()), 0);
+    }
     if (preview.display_text.trimmed().isEmpty() && preview.display_images.empty())
         return 0;
     return lay_out_display_text(preview, preview.body_font, body_line_height(preview), width, alignment, painter, origin);
@@ -1098,6 +1322,11 @@ static float lay_out_code_leaf(MarkdownPreview &preview, uint32_t block, float w
     float y = padding;
     for (uint32_t index = 0; index < leaf.lines_count; ++index) {
         const MarkdownLine &line = preview.data.lines[leaf.lines_first + index];
+        if (preview.text_pass == MarkdownTextPass::Search) {
+            preview.drawn_part = first_part + index;
+            search_text_part(preview, make_code_line_text(line, units));
+            continue;
+        }
         bool is_ascii;
         bool is_one_row = count_code_columns(line, units, is_ascii) <= row_columns && is_ascii;
         QString text;
@@ -1147,15 +1376,15 @@ static float lay_out_table_leaf(MarkdownPreview &preview, uint32_t block, float 
     float padding_x = css_pixels(preview, MARKDOWN_CELL_PADDING_X), padding_y = css_pixels(preview, MARKDOWN_CELL_PADDING_Y);
     float line_height = body_line_height(preview);
 
-    // Natural widths: each cell laid out on one line.
+    // Natural widths: each cell laid out on one line. A search needs none.
     std::vector<float> &widths = preview.column_widths;
     widths.assign(columns, 0);
-    for (uint32_t row = 0; row < table.lines_count; ++row) {
+    for (uint32_t row = 0; row < table.lines_count && preview.text_pass != MarkdownTextPass::Search; ++row) {
         find_markdown_table_cells(data, units, block, row);
         for (uint32_t cell = 0; cell < columns; ++cell) {
             uint32_t start = data.cell_starts[cell], end = data.cell_ends[cell];
             parse_markdown_cell_inlines(data, units, start, end, preview.inline_data);
-            build_display_text(preview, row == 0 ? DISPLAY_BOLD : 0);
+            build_display_text(preview, row == 0 ? DISPLAY_BOLD : 0, width);
             QTextLayout &layout = preview.layout;
             layout.setText(preview.display_text);
             layout.setFont(preview.body_font);
@@ -1198,7 +1427,7 @@ static float lay_out_table_leaf(MarkdownPreview &preview, uint32_t block, float 
         float row_height = line_height;
         for (uint32_t cell = 0; cell < columns; ++cell) {
             parse_markdown_cell_inlines(data, units, starts[cell], ends[cell], preview.inline_data);
-            build_display_text(preview, row == 0 ? DISPLAY_BOLD : 0);
+            build_display_text(preview, row == 0 ? DISPLAY_BOLD : 0, widths[cell] - 2 * padding_x);
             row_height = qMax(row_height, lay_out_display_text(preview, preview.body_font, line_height, widths[cell] - 2 * padding_x, Qt::AlignLeft, nullptr, QPointF()));
         }
         row_height += 2 * padding_y;
@@ -1214,7 +1443,7 @@ static float lay_out_table_leaf(MarkdownPreview &preview, uint32_t block, float 
             float x = 0;
             for (uint32_t cell = 0; cell < columns; ++cell) {
                 parse_markdown_cell_inlines(data, units, starts[cell], ends[cell], preview.inline_data);
-                build_display_text(preview, row == 0 ? DISPLAY_BOLD : 0);
+                build_display_text(preview, row == 0 ? DISPLAY_BOLD : 0, widths[cell] - 2 * padding_x);
                 Qt::Alignment alignment = ALIGNMENTS[int(data.table_alignments[table.table.alignments_first + cell])];
                 painter->setPen(preview.text_color);
                 lay_out_display_text(preview, preview.body_font, line_height, widths[cell] - 2 * padding_x, alignment, painter,
@@ -1371,6 +1600,46 @@ static void find_container_insets(const MarkdownPreview &preview, const Markdown
     }
 }
 
+// Moves the placing's <details> nesting past an HTML block's tags: a closed <details> hides what follows it until its
+// </details>.
+static void place_details_tags(MarkdownPreview &preview, uint32_t index)
+{
+    const MarkdownBlock &block = preview.data.blocks[index];
+    const char16_t *units = preview.document->text.units.data();
+    for (uint32_t at = block.source_start; at < block.source_end; ++at) {
+        bool is_closing;
+        if (units[at] != u'<' || !is_details_tag(units, at, block.source_end, is_closing))
+            continue;
+        if (is_closing) {
+            if (preview.placing_hidden_depth == preview.placing_details_depth)
+                preview.placing_hidden_depth = 0;
+            preview.placing_details_depth -= preview.placing_details_depth > 0 ? 1 : 0;
+        } else {
+            preview.placing_details_depth += 1;
+            bool is_open;
+            find_details_opening(preview, index, is_open);
+            if (preview.placing_hidden_depth == 0 && !is_open)
+                preview.placing_hidden_depth = preview.placing_details_depth;
+        }
+    }
+}
+
+// Closes the container on top of the stack, as tall as its children, or a line when it has none, or nothing when it's
+// hidden.
+static void close_placing(MarkdownPreview &preview, std::vector<MarkdownPlacing> &stack)
+{
+    MarkdownPlacing closed = stack.back();
+    stack.pop_back();
+    MarkdownPlace &closed_place = preview.places[closed.block];
+    if (closed_place.is_hidden)
+        return;
+    closed_place.bottom = closed.has_child ? closed.next_top : closed_place.top + body_line_height(preview);
+    MarkdownPlacing &holder = stack.back();
+    holder.next_top = closed_place.bottom;
+    holder.has_child = true;
+    holder.margin_below = qMax(margin_below(preview, closed.block), closed.margin_below);
+}
+
 // Places the blocks from first in the drawn order to end, under an open container on stack. Containers close when a
 // block that isn't theirs comes.
 static float place_run(MarkdownPreview &preview, std::vector<MarkdownPlacing> &stack, size_t first, size_t end)
@@ -1381,17 +1650,8 @@ static float place_run(MarkdownPreview &preview, std::vector<MarkdownPlacing> &s
         const MarkdownBlock &block = data.blocks[index];
         MarkdownPlace &place = preview.places[index];
 
-        // Containers this block isn't in close, each as tall as its children.
-        while (stack.size() > 1 && stack.back().block != block.parent) {
-            MarkdownPlacing closed = stack.back();
-            stack.pop_back();
-            MarkdownPlace &closed_place = preview.places[closed.block];
-            closed_place.bottom = closed.has_child ? closed.next_top : closed_place.top + body_line_height(preview);
-            MarkdownPlacing &holder = stack.back();
-            holder.next_top = closed_place.bottom;
-            holder.has_child = true;
-            holder.margin_below = qMax(margin_below(preview, closed.block), closed.margin_below);
-        }
+        while (stack.size() > 1 && stack.back().block != block.parent)
+            close_placing(preview, stack);
 
         MarkdownPlacing &holder = stack.back();
         const MarkdownBlock &container = data.blocks[holder.block];
@@ -1401,9 +1661,16 @@ static float place_run(MarkdownPreview &preview, std::vector<MarkdownPlacing> &s
         place.left = container_place.left + inset_left;
         place.width = qMax(1.0f, container_place.width - inset_left - inset_right);
 
-        // Front matter is hidden, and takes no room.
-        if (block.kind == MarkdownBlockKind::FrontMatter) {
+        // Front matter, HTML that shows nothing (a comment, a </details>) and what a closed <details> holds take no
+        // room and add no margin. A hidden container's children are hidden too.
+        place.is_hidden = preview.placing_hidden_depth != 0;
+        bool is_empty_html = block.kind == MarkdownBlockKind::HtmlBlock && place.is_measured && place.height == 0;
+        if (block.kind == MarkdownBlockKind::HtmlBlock)
+            place_details_tags(preview, index);
+        if (place.is_hidden || is_empty_html || block.kind == MarkdownBlockKind::FrontMatter) {
             place.top = place.bottom = holder.next_top;
+            if (!is_leaf(block.kind))
+                stack.push_back({index, place.top, false, 0});
             continue;
         }
 
@@ -1426,15 +1693,8 @@ static float place_run(MarkdownPreview &preview, std::vector<MarkdownPlacing> &s
         }
     }
 
-    while (stack.size() > 1) {
-        MarkdownPlacing closed = stack.back();
-        stack.pop_back();
-        MarkdownPlace &closed_place = preview.places[closed.block];
-        closed_place.bottom = closed.has_child ? closed.next_top : closed_place.top + body_line_height(preview);
-        stack.back().next_top = closed_place.bottom;
-        stack.back().has_child = true;
-        stack.back().margin_below = qMax(margin_below(preview, closed.block), closed.margin_below);
-    }
+    while (stack.size() > 1)
+        close_placing(preview, stack);
     return stack.back().next_top;
 }
 
@@ -1469,6 +1729,8 @@ static void place_blocks(MarkdownPreview &preview)
     // The flow ends where the first footnote definition starts in the drawn order.
     std::vector<MarkdownPlacing> &stack = preview.placing_stack;
     stack.clear();
+    preview.placing_details_depth = 0;
+    preview.placing_hidden_depth = 0;
     stack.push_back({0, top_padding, false, 0});
     size_t flow_end = preview.drawn_order.size();
     for (size_t order = 0; order < preview.drawn_order.size(); ++order) {
@@ -1629,6 +1891,12 @@ static void show_markdown_document(MarkdownPreview &preview, TextDocument *docum
 MarkdownPreview::~MarkdownPreview()
 {
     show_markdown_document(*this, nullptr);
+    for (size_t index = 0; index < markdown_previews.size(); ++index) {
+        if (markdown_previews[index] == this) {
+            markdown_previews.erase(markdown_previews.begin() + ptrdiff_t(index));
+            break;
+        }
+    }
 }
 
 // The index in the drawn order of the last block starting at or above y.
@@ -1741,6 +2009,7 @@ static void update_markdown_preview(MarkdownPreview &preview, TextChange change)
             break;
         preview.places[new_front].height = old_places[old_front].height;
         preview.places[new_front].is_measured = old_places[old_front].is_measured;
+        preview.places[new_front].is_details_toggled = old_places[old_front].is_details_toggled;
         last_front = new_front;
         old_front = next_leaf(old_blocks, old_front + 1);
         new_front = next_leaf(new_blocks, new_front + 1);
@@ -1760,6 +2029,7 @@ static void update_markdown_preview(MarkdownPreview &preview, TextChange change)
             break;
         preview.places[new_back].height = old_places[old_back].height;
         preview.places[new_back].is_measured = old_places[old_back].is_measured;
+        preview.places[new_back].is_details_toggled = old_places[old_back].is_details_toggled;
         first_back = new_back;
         first_back_old = old_back;
         old_back = previous_leaf(old_blocks, old_back);
@@ -1976,7 +2246,7 @@ static bool measure_leaves(MarkdownPreview &preview, size_t first, size_t end, u
     for (size_t order = first; order < end; ++order) {
         uint32_t index = preview.drawn_order[order];
         MarkdownPlace &place = preview.places[index];
-        if (!is_leaf(data.blocks[index].kind) || place.is_measured)
+        if (!is_leaf(data.blocks[index].kind) || place.is_measured || place.is_hidden)
             continue;
         float height = lay_out_leaf(preview, index, place.width, nullptr, QPointF(), 0, 0);
         is_changed = is_changed || height != place.height;
@@ -2107,10 +2377,18 @@ static bool measure_view(MarkdownPreview &preview)
 // moved any block, everything is drawn again.
 void MarkdownPreview::scrollContentsBy(int, int dy)
 {
-    if (is_placing_view || needs_placing || measure_view(*this))
+    if (is_placing_view || needs_placing || measure_view(*this)) {
         viewport()->update();
-    else
+    } else {
         viewport()->scroll(0, dy);
+        size_t kept = 0;
+        for (MarkdownDrawnImage drawn : drawn_images) {
+            drawn.rect.translate(0, dy);
+            if (drawn.rect.intersects(viewport()->rect()))
+                drawn_images[kept++] = drawn;
+        }
+        drawn_images.resize(kept);
+    }
 
     // What's under the mouse moved.
     if (is_mouse_over && !is_selecting)
@@ -2268,6 +2546,13 @@ static void draw_container(MarkdownPreview &preview, QPainter &painter, uint32_t
 
 void MarkdownPreview::paintEvent(QPaintEvent *event)
 {
+    size_t kept = 0;
+    for (const MarkdownDrawnImage &drawn : drawn_images) {
+        if (!drawn.rect.intersects(event->rect()))
+            drawn_images[kept++] = drawn;
+    }
+    drawn_images.resize(kept);
+
     QPainter painter(viewport());
     painter.fillRect(event->rect(), paper_color);
     if (!document || data.blocks.empty() || !theme) {
@@ -2301,7 +2586,7 @@ void MarkdownPreview::paintEvent(QPaintEvent *event)
         const MarkdownPlace &place = places[index];
         if (place.top > view_bottom)
             break;
-        if (place.bottom < view_top || index == 0)
+        if (place.bottom < view_top || index == 0 || place.is_hidden)
             continue;
         if (!is_leaf(data.blocks[index].kind)) {
             draw_container(*this, painter, index, scroll);
@@ -2337,7 +2622,8 @@ static MarkdownHit find_text_hit_at(MarkdownPreview &preview, QPointF point)
 {
     float scroll = float(preview.verticalScrollBar()->value());
     size_t order = find_drawn_block_at(preview, float(point.y()) + scroll);
-    while (order + 1 < preview.drawn_order.size() && !is_leaf(preview.data.blocks[preview.drawn_order[order]].kind))
+    while (order + 1 < preview.drawn_order.size() &&
+           (!is_leaf(preview.data.blocks[preview.drawn_order[order]].kind) || preview.places[preview.drawn_order[order]].is_hidden))
         order += 1;
     uint32_t index = preview.drawn_order[order];
     const MarkdownPlace &place = preview.places[index];
@@ -2462,7 +2748,7 @@ static void copy_markdown_selection(MarkdownPreview &preview)
     size_t last = qMin(size_t(qMax(anchor.part, end.part) >> 32), preview.drawn_order.size() - 1);
     for (size_t order = first; order <= last; ++order) {
         uint32_t index = preview.drawn_order[order];
-        if (!is_leaf(preview.data.blocks[index].kind))
+        if (!is_leaf(preview.data.blocks[index].kind) || preview.places[index].is_hidden)
             continue;
         const MarkdownPlace &place = preview.places[index];
         preview.drawn_part = uint64_t(order) << 32;
@@ -2478,6 +2764,64 @@ static void copy_markdown_selection(MarkdownPreview &preview)
         preview.viewport()->update();
     }
     preview.copied_text = QString();
+}
+
+// Searches the preview's shown text, every leaf but hidden ones, for an expression: the matches counted, the one after
+// from or before it found, and which is selected. The leaves' inlines are parsed and their text built for it, but not
+// laid out, and nothing is kept.
+static void search_markdown(MarkdownPreview &preview, const QRegularExpression &expression, MarkdownTextPlace from, bool is_backwards)
+{
+    MarkdownSearch &search = preview.search;
+    search = {};
+    search.expression = &expression;
+    search.from = from;
+    search.is_backwards = is_backwards;
+    search.found_start.part = UINT64_MAX;
+    search.selection_start = preview.selection_anchor;
+    search.selection_end = preview.selection_end;
+    if (is_text_place_before(search.selection_end, search.selection_start)) {
+        search.selection_start = preview.selection_end;
+        search.selection_end = preview.selection_anchor;
+    }
+
+    preview.text_pass = MarkdownTextPass::Search;
+    for (size_t order = 0; order < preview.drawn_order.size() && preview.document; ++order) {
+        uint32_t index = preview.drawn_order[order];
+        const MarkdownPlace &place = preview.places[index];
+        if (!is_leaf(preview.data.blocks[index].kind) || place.is_hidden)
+            continue;
+        preview.drawn_part = uint64_t(order) << 32;
+        lay_out_leaf(preview, index, place.width, nullptr, QPointF(), 0, 0);
+    }
+    preview.text_pass = MarkdownTextPass::Draw;
+
+    // Past the last match, the search goes round to the first; before the first, to the last.
+    if (search.found_start.part == UINT64_MAX && search.count > 0) {
+        search.found_start = is_backwards ? search.last_start : search.first_start;
+        search.found_end = is_backwards ? search.last_end : search.first_end;
+    }
+}
+
+// Selects the next match after the selection, or the one before it, or from the selection's start when the query
+// changed, and scrolls its leaf into view when it isn't.
+static void select_markdown_match(MarkdownPreview &preview, const QRegularExpression &expression, bool is_backwards, bool is_from_start)
+{
+    MarkdownTextPlace start = preview.selection_anchor, end = preview.selection_end;
+    if (is_text_place_before(end, start)) {
+        start = preview.selection_end;
+        end = preview.selection_anchor;
+    }
+    search_markdown(preview, expression, is_backwards || is_from_start ? start : end, is_backwards);
+    if (preview.search.found_start.part == UINT64_MAX)
+        return;
+
+    preview.selection_anchor = preview.search.found_start;
+    preview.selection_end = preview.search.found_end;
+    const MarkdownPlace &place = preview.places[preview.drawn_order[size_t(preview.search.found_start.part >> 32)]];
+    float scroll = float(preview.verticalScrollBar()->value()), height = float(preview.viewport()->height());
+    if (place.top < scroll || place.bottom > scroll + height)
+        preview.verticalScrollBar()->setValue(int(place.top - height / 3));
+    preview.viewport()->update();
 }
 
 static void select_all_markdown(MarkdownPreview &preview)
@@ -2664,6 +3008,19 @@ void MarkdownPreview::mouseReleaseEvent(QMouseEvent *event)
         if (hit.link_part != UINT64_MAX && hit_link_target == target)
             follow_markdown_link(*this, target);
     }
+
+    // A click on the text of an HTML block opening a <details> opens or closes it.
+    if (target.isEmpty() && !is_selected && document && !drawn_order.empty()) {
+        MarkdownHit hit = find_text_hit_at(*this, event->position());
+        uint32_t index = drawn_order[size_t(hit.place.part >> 32)];
+        bool is_open;
+        if (hit.is_over_text && find_details_opening(*this, index, is_open)) {
+            places[index].is_details_toggled = !places[index].is_details_toggled;
+            needs_placing = true;
+            measure_timer.start(0, this);
+            viewport()->update();
+        }
+    }
     update_markdown_hover(*this);
 }
 
@@ -2703,4 +3060,187 @@ bool MarkdownPreview::viewportEvent(QEvent *event)
         update_markdown_hover(*this);
     }
     return QAbstractScrollArea::viewportEvent(event);
+}
+
+//
+// Images: the workers' results, animations, and giving up pixels.
+//
+
+// Whether any preview drew an image where it still is on screen.
+static bool is_image_on_screen(uint32_t index)
+{
+    for (MarkdownPreview *preview : markdown_previews) {
+        for (const MarkdownDrawnImage &drawn : preview->drawn_images) {
+            if (drawn.image == index)
+                return true;
+        }
+    }
+    return false;
+}
+
+// Asks for the next frame of every animation on screen whose frame is due, and sets the timer for the next one due.
+// An animation off screen asks for nothing, so it costs nothing until it's drawn again.
+static void run_markdown_animations()
+{
+    qint64 now = image_data.clock.elapsed();
+    qint64 next_due = INT64_MAX;
+    for (uint32_t index = 0; index < image_data.images.size(); ++index) {
+        MarkdownImage &image = image_data.images[index];
+        if (!image.animation || image.is_decoding || !is_image_on_screen(index))
+            continue;
+        if (now >= image.next_frame_time)
+            decode_markdown_image(index, image.pixels.size());
+        else
+            next_due = qMin(next_due, image.next_frame_time);
+    }
+    if (next_due == INT64_MAX)
+        image_data.events->animation_timer.stop();
+    else
+        image_data.events->animation_timer.start(int(next_due - now), image_data.events);
+}
+
+// An image's size or its failing changes the leaves holding it: every leaf that may hold an image is measured again,
+// with the view kept where it is.
+static void measure_image_leaves_again(MarkdownPreview &preview)
+{
+    if (!preview.document)
+        return;
+    const char16_t *units = preview.document->text.units.data();
+    bool is_any = false;
+    for (uint32_t index = 0; index < preview.data.blocks.size(); ++index) {
+        const MarkdownBlock &block = preview.data.blocks[index];
+        if (!is_leaf(block.kind) || block.kind == MarkdownBlockKind::CodeBlock)
+            continue;
+        bool may_hold_image = false;
+        for (uint32_t at = block.source_start; at + 1 < block.source_end && !may_hold_image; ++at)
+            may_hold_image = (units[at] == u'!' && units[at + 1] == u'[') || (units[at] == u'<' && (units[at + 1] | 0x20) == u'i');
+        if (may_hold_image) {
+            preview.places[index].is_measured = false;
+            is_any = true;
+        }
+    }
+    if (is_any) {
+        preview.measure_timer.start(0, &preview);
+        preview.viewport()->update();
+    }
+}
+
+static bool release_image_pixels();
+
+// The workers' finished jobs: sizes and pixels arrive, and the previews draw them where they are.
+bool MarkdownImageEvents::event(QEvent *event)
+{
+    if (event->type() != IMAGE_JOBS_DONE_EVENT)
+        return QObject::event(event);
+
+    std::vector<MarkdownImageJob> jobs;
+    {
+        std::lock_guard<std::mutex> hold(image_data.lock);
+        jobs.swap(image_data.finished_jobs);
+    }
+
+    qint64 now = image_data.clock.elapsed();
+    bool is_size_changed = false;
+    for (MarkdownImageJob &job : jobs) {
+        MarkdownImage &image = image_data.images[job.image];
+
+        // A fetch: the image's size, or its failing. New bytes give up the pixels of the old ones.
+        if (job.kind == MarkdownImageJobKind::Fetch) {
+            MarkdownImageState state = job.is_failed ? MarkdownImageState::Failed : MarkdownImageState::OnDisk;
+            is_size_changed = is_size_changed || state != image.state || job.natural_width != image.natural_width ||
+                              job.natural_height != image.natural_height;
+            image.state = state;
+            image.natural_width = job.natural_width;
+            image.natural_height = job.natural_height;
+            if (job.is_changed && !image.is_decoding) {
+                image.pixels = QImage();
+                delete image.animation;
+                image.animation = nullptr;
+            }
+            continue;
+        }
+
+        // A decode: the pixels, or an animation's frame, drawn where the previews have the image.
+        image.is_decoding = false;
+        if (job.is_failed) {
+            image.state = MarkdownImageState::Failed;
+            is_size_changed = true;
+            continue;
+        }
+        image.pixels = job.pixels;
+        image.animation = job.animation;
+        image.next_frame_time = now + job.frame_delay;
+        for (MarkdownPreview *preview : markdown_previews) {
+            for (const MarkdownDrawnImage &drawn : preview->drawn_images) {
+                if (drawn.image == job.image)
+                    preview->viewport()->update(drawn.rect);
+            }
+        }
+    }
+
+    if (is_size_changed) {
+        for (MarkdownPreview *preview : markdown_previews)
+            measure_image_leaves_again(*preview);
+    }
+    run_markdown_animations();
+    if (release_image_pixels() && !release_timer.isActive())
+        release_timer.start(int(IMAGE_RELEASE_MILLISECONDS / 2), this);
+    return true;
+}
+
+// Gives up pixels, keeping the image's size: those no preview has drawn for a while, and more while the pixels kept are
+// over three screens' worth of the previews' views, the longest undrawn first. Pixels on screen stay. Says whether any
+// are kept.
+static bool release_image_pixels()
+{
+    qint64 limit = 0;
+    for (MarkdownPreview *preview : markdown_previews) {
+        qreal ratio = preview->devicePixelRatioF();
+        limit += qint64(3 * 4 * preview->viewport()->width() * preview->viewport()->height() * ratio * ratio);
+    }
+
+    qint64 now = image_data.clock.elapsed();
+    qint64 kept = 0;
+    for (uint32_t index = 0; index < image_data.images.size(); ++index) {
+        MarkdownImage &image = image_data.images[index];
+        if (image.pixels.isNull() || image.is_decoding)
+            continue;
+        if (is_image_on_screen(index))
+            image.last_drawn_time = now;
+        if (now - image.last_drawn_time < IMAGE_RELEASE_MILLISECONDS) {
+            kept += image.pixels.sizeInBytes();
+            continue;
+        }
+        image.pixels = QImage();
+        delete image.animation;
+        image.animation = nullptr;
+    }
+
+    while (kept > limit) {
+        uint32_t oldest = NO_IMAGE;
+        for (uint32_t index = 0; index < image_data.images.size(); ++index) {
+            const MarkdownImage &image = image_data.images[index];
+            if (image.pixels.isNull() || image.is_decoding || image.last_drawn_time == now)
+                continue;
+            if (oldest == NO_IMAGE || image.last_drawn_time < image_data.images[oldest].last_drawn_time)
+                oldest = index;
+        }
+        if (oldest == NO_IMAGE)
+            break;
+        MarkdownImage &image = image_data.images[oldest];
+        kept -= image.pixels.sizeInBytes();
+        image.pixels = QImage();
+        delete image.animation;
+        image.animation = nullptr;
+    }
+    return kept > 0;
+}
+
+// Animations' frames come due, and pixels no preview has drawn for a while are given up.
+void MarkdownImageEvents::timerEvent(QTimerEvent *event)
+{
+    if (event->timerId() == animation_timer.timerId())
+        run_markdown_animations();
+    else if (!release_image_pixels())
+        release_timer.stop();
 }

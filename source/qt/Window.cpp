@@ -480,6 +480,7 @@ struct EditorWindow : QMainWindow {
     QToolButton *regular_expression_button = nullptr;
     QLabel *find_count_label = nullptr;
     QRegularExpression find_expression;
+    MarkdownPreview *found_preview = nullptr;    // the preview the bar searches, when Find was asked for in one
     TextView *counted_view = nullptr;
     uint32_t counted_version = 0;
     uint32_t counted_matches = 0;
@@ -657,7 +658,7 @@ static void update_find_count(EditorWindow &window)
     TextView *view = active_view(window);
     QLabel *label = window.find_count_label;
     label->setToolTip(QString());
-    if (!view || window.find_field->text().isEmpty()) {
+    if ((!view && !window.found_preview) || window.find_field->text().isEmpty()) {
         label->setText(QStringLiteral("No results"));
         return;
     }
@@ -667,10 +668,16 @@ static void update_find_count(EditorWindow &window)
         return;
     }
 
-    // With nothing selected the count can't change until the text does, so moving the caret doesn't count again.
+    // With nothing selected the count can't change until the text does, so moving the caret doesn't count again. A
+    // preview counts by searching its shown text.
     uint32_t selected_number = 0;
     bool is_counted = window.counted_view == view && window.counted_version == view->document.text_version;
-    if (view->caret != view->anchor || !is_counted) {
+    if (window.found_preview) {
+        MarkdownPreview &preview = *window.found_preview;
+        search_markdown(preview, window.find_expression, preview.selection_anchor, false);
+        window.counted_matches = qMin(preview.search.count, MAX_COUNTED_MATCHES + 1);
+        selected_number = preview.search.selected_number;
+    } else if (view->caret != view->anchor || !is_counted) {
         window.counted_matches = count_matches(*view, window.find_expression, MAX_COUNTED_MATCHES + 1, selected_number);
         window.counted_view = view;
         window.counted_version = view->document.text_version;
@@ -699,13 +706,19 @@ static void show_find_matches(EditorWindow &window)
         }
     }
 
+    // A preview the bar searches highlights its matches instead of the tab.
     TextView *view = active_view(window);
-    if (!view)
-        return;
-
-    view->find_expression = has_find_search(window) ? &window.find_expression : nullptr;
-    view->viewport()->update();
-    update_find_count(window);
+    MarkdownPreview *preview = window.found_preview;
+    if (preview) {
+        preview->find_expression = has_find_search(window) ? &window.find_expression : nullptr;
+        preview->viewport()->update();
+    }
+    if (view) {
+        view->find_expression = has_find_search(window) && !preview ? &window.find_expression : nullptr;
+        view->viewport()->update();
+    }
+    if (view || preview)
+        update_find_count(window);
 }
 
 // A button on the bar that runs a command through command_chosen, as a menu item does.
@@ -745,7 +758,7 @@ static int find_bar_cover(const EditorWindow &window, const TextView &view)
 static void place_find_bar(EditorWindow &window)
 {
     TabGroup *group = window.active_group;
-    QWidget *page = group->currentWidget();
+    QWidget *page = window.found_preview ? static_cast<QWidget *>(window.found_preview) : group->currentWidget();
     QRect area = page ? QRect(page->mapTo(&window, QPoint(0, 0)), page->size()) : QRect(group->mapTo(&window, QPoint(0, 0)), group->size());
     int scroll_bar_width = window.style()->pixelMetric(QStyle::PM_ScrollBarExtent);
 
@@ -848,13 +861,14 @@ static void show_find_bar(EditorWindow &window, bool with_replace)
 {
     if (!window.find_bar)
         make_find_bar(window);
-    window.replace_toggle->setChecked(with_replace);
+    window.replace_toggle->setChecked(with_replace && !window.found_preview);
+    window.replace_toggle->setEnabled(!window.found_preview);
     window.find_bar->show();
     place_find_bar(window);
 
     // An expression search looks for the selected text as it is, so it's escaped.
     TextView *view = active_view(window);
-    if (view && view->caret != view->anchor) {
+    if (view && view->caret != view->anchor && !window.found_preview) {
         uint32_t start = selection_start(*view);
         std::u16string_view selected(view->text.units.data() + start, selection_end(*view) - start);
         QString query = qstring_of(selected);
@@ -873,18 +887,38 @@ static void hide_find_bar(EditorWindow &window)
 {
     window.find_bar->hide();
     show_find_matches(window);
-    if (active_view(window))
+    if (window.found_preview)
+        window.found_preview->setFocus();
+    else if (active_view(window))
         active_view(window)->setFocus();
+}
+
+// The bar searches the tab again, the preview it searched no longer highlighting its matches.
+static void stop_finding_in_preview(EditorWindow &window)
+{
+    if (!window.found_preview)
+        return;
+    window.found_preview->find_expression = nullptr;
+    window.found_preview->viewport()->update();
+    window.found_preview = nullptr;
+    if (window.replace_toggle)
+        window.replace_toggle->setEnabled(true);
 }
 
 // Find Next and Find Previous. Before there is a query they open the bar.
 static void find_match(EditorWindow &window, bool backwards)
 {
     TextView *view = active_view(window);
-    if (!view)
+    if (!view && !window.found_preview)
         return;
     if (!window.find_bar || window.find_field->text().isEmpty()) {
         show_find_bar(window, false);
+        return;
+    }
+    if (window.found_preview) {
+        if (window.find_expression.isValid())
+            select_markdown_match(*window.found_preview, window.find_expression, backwards, false);
+        update_find_count(window);
         return;
     }
 
@@ -897,7 +931,7 @@ static void find_match(EditorWindow &window, bool backwards)
 static void replace_match(EditorWindow &window)
 {
     TextView *view = active_view(window);
-    if (!view || !has_find_search(window))
+    if (!view || !has_find_search(window) || window.found_preview)
         return;
 
     replace_selected_match(*view, window.find_expression, view_of(window.replace_field->text()), window.regular_expression_button->isChecked());
@@ -919,6 +953,7 @@ static void show_settings_in_view(TextView &view)
 static void show_active_tab(EditorWindow &window)
 {
     TextView *view = active_view(window);
+    stop_finding_in_preview(window);
     if (window.find_bar) {
         window.counted_view = nullptr;
         show_find_matches(window);
@@ -1401,6 +1436,13 @@ static bool confirm_overwrite_changed_file(EditorWindow &window, TextView &view,
     return message.clickedButton() == overwrite;
 }
 
+static bool save_tab(EditorWindow &window, TextView *view, bool choose_path);
+
+static bool save_new_document(TextView &view)
+{
+    return save_tab(window_of(&view), &view, true);
+}
+
 // Saves the tab to its file, or to a file the user picks for Save As or when it has none. A deleted file is written
 // again. Says whether it saved.
 static bool save_tab(EditorWindow &window, TextView *view, bool choose_path)
@@ -1860,6 +1902,8 @@ static void remove_leaf(EditorWindow &window, QWidget *leaf)
 // Closes a preview. Its document lets go of it at once, and the pane goes once its events are done.
 static void close_preview(EditorWindow &window, PreviewPane &pane)
 {
+    if (window.found_preview == &pane.preview)
+        stop_finding_in_preview(window);
     pane.followed_group->preview = nullptr;
     show_markdown_document(pane.preview, nullptr);
     remove_leaf(window, &pane);
@@ -3347,15 +3391,20 @@ void EditorWindow::command_chosen(QAction *action)
             }
             break;
 
-        case COMMAND_FIND: show_find_bar(*this, false); break;
-        case COMMAND_REPLACE: show_find_bar(*this, true); break;
+        // Find in a preview with focus searches the preview.
+        case COMMAND_FIND:
+        case COMMAND_REPLACE:
+            stop_finding_in_preview(*this);
+            found_preview = dynamic_cast<MarkdownPreview *>(focusWidget());
+            show_find_bar(*this, action->data().toInt() == COMMAND_REPLACE);
+            break;
         case COMMAND_FIND_NEXT: find_match(*this, false); break;
         case COMMAND_FIND_PREVIOUS: find_match(*this, true); break;
         case COMMAND_REPLACE_MATCH: replace_match(*this); break;
         case COMMAND_CLOSE_FIND: hide_find_bar(*this); break;
 
         case COMMAND_REPLACE_ALL:
-            if (view && has_find_search(*this))
+            if (view && has_find_search(*this) && !found_preview)
                 replace_all_matches(*view, find_expression, view_of(replace_field->text()), regular_expression_button->isChecked());
             break;
 
@@ -3903,6 +3952,7 @@ void EditorWindow::dragMoveEvent(QDragMoveEvent *event)
 }
 
 // The files open after the drop is done, so the file manager isn't left waiting on a message about one that can't.
+// Images dropped on a Markdown tab's text are linked where the mouse is instead.
 void EditorWindow::dropEvent(QDropEvent *event)
 {
     QStringList paths = dropped_files(event->mimeData());
@@ -3913,6 +3963,21 @@ void EditorWindow::dropEvent(QDropEvent *event)
 
     event->setDropAction(Qt::CopyAction);
     event->accept();
+    QWidget *target = childAt(event->position().toPoint());
+    TextView *view = target ? dynamic_cast<TextView *>(target->parentWidget()) : nullptr;
+    if (view && view->document.text.language == Language::Markdown) {
+        uint32_t offset = hit_test(*view, content_point(*view, view->viewport()->mapFrom(this, event->position())));
+        set_selection(*view, offset, offset);
+        QStringList images;
+        for (qsizetype index = paths.size(); index > 0; --index) {
+            if (is_image_file(paths[index - 1])) {
+                images.prepend(paths[index - 1]);
+                paths.removeAt(index - 1);
+            }
+        }
+        link_images(*view, images, QImage());
+        select_tab(*this, view);
+    }
     dropped_paths += paths;
     QTimer::singleShot(0, this, &EditorWindow::open_dropped_files);
 }
@@ -3943,7 +4008,9 @@ void EditorWindow::find_query_changed()
     counted_view = nullptr;
 
     TextView *view = active_view(*this);
-    if (view && has_find_search(*this))
+    if (found_preview && has_find_search(*this))
+        select_markdown_match(*found_preview, find_expression, false, true);
+    else if (view && has_find_search(*this))
         select_match(*view, find_expression, selection_start(*view), false, find_bar_cover(*this, *view));
     show_find_matches(*this);
 }

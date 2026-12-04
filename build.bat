@@ -26,6 +26,12 @@ if not exist build\Qt6Gui.dll copy "%QT%\bin\Qt6Gui.dll" build >nul
 if not exist build\Qt6Widgets.dll copy "%QT%\bin\Qt6Widgets.dll" build >nul
 if not exist build\platforms\qwindows.dll copy "%QT%\plugins\platforms\qwindows.dll" build\platforms >nul
 
+rem Qt's image plugins for the Markdown preview: JPEG, GIF and SVG, which needs Qt6Svg. Each loads only when an image of
+rem its kind is shown; PNG is built into Qt6Gui.
+if not exist build\imageformats mkdir build\imageformats
+for %%P in (qjpeg qgif qsvg) do if not exist build\imageformats\%%P.dll copy "%QT%\plugins\imageformats\%%P.dll" build\imageformats >nul
+if not exist build\Qt6Svg.dll copy "%QT%\bin\Qt6Svg.dll" build >nul
+
 rc /nologo /fo build\retina-code.res resources\retina-code.rc
 
 rem One translation unit: main_qt.cpp includes everything else. The editor also uses three of Qt's private headers,
@@ -37,4 +43,4 @@ cl /nologo /O2 /std:c++20 /utf-8 /permissive- /Zc:__cplusplus /MD /EHs-c- /D_HAS
    /I "%QT%\include\QtGui\6.12.1" /I "%QT%\include\QtGui\6.12.1\QtGui" ^
    %DEFINES% source\main_qt.cpp build\retina-code.res /Fo%OUT%\ /Fe%OUT%\RetinaCode.exe ^
    /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /INCREMENTAL:NO /MANIFEST:NO ^
-   /LIBPATH:"%QT%\lib" Qt6Core.lib Qt6Gui.lib Qt6Widgets.lib
+   /LIBPATH:"%QT%\lib" Qt6Core.lib Qt6Gui.lib Qt6Widgets.lib winhttp.lib delayimp.lib /DELAYLOAD:winhttp.dll
