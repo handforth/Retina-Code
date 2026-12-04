@@ -1783,6 +1783,14 @@ bool reparse_markdown_blocks(MarkdownData &data, MarkdownData &scratch, const ch
     }
     if (before == NO_MARKDOWN_BLOCK || blocks[before].kind == MarkdownBlockKind::FrontMatter)
         return false;
+
+    // A document opening with a "---" line that has no front matter gets it from any "---" line added later, so it's
+    // read whole.
+    uint32_t first_line_end = 0;
+    while (first_line_end < length && units[first_line_end] != u'\n')
+        first_line_end += 1;
+    if (blocks[1].kind != MarkdownBlockKind::FrontMatter && is_front_matter_fence(units, 0, first_line_end, false))
+        return false;
     uint32_t read_start = find_line_start(units, blocks[before].source_start);
     uint32_t first_line = blocks[before].first_line;
 
@@ -1792,9 +1800,12 @@ bool reparse_markdown_blocks(MarkdownData &data, MarkdownData &scratch, const ch
     uint32_t candidate_line = 0;
     uint32_t last = NO_MARKDOWN_BLOCK;
     for (int tries = 0; candidate != NO_MARKDOWN_BLOCK && tries < 4; candidate = blocks[candidate].next_sibling) {
+        // Only a block starting after the edit moves by it; one in the text it replaced is gone.
+        if (blocks[candidate].source_start <= old_end)
+            continue;
         uint32_t candidate_start = shift(blocks[candidate].source_start, unit_shift);
         candidate_line = find_line_start(units, candidate_start);
-        if (blocks[candidate].source_start <= old_end || candidate_line <= new_end)
+        if (candidate_line <= new_end)
             continue;
         tries += 1;
 

@@ -956,12 +956,32 @@ static int run_reparse_test(const char *path, int edit_count, uint32_t seed)
     uint32_t state = seed;
     int partial = 0, failures = 0;
     double partial_time = 0, full_time = 0;
+    std::u16string document_units = utf8_to_utf16(document);
     for (int edit = 0; edit < edit_count; ++edit) {
         state = state * 1664525u + 1013904223u;
-        uint32_t at = (state >> 8) % uint32_t(units.size());
+        uint32_t at = units.empty() ? 0 : (state >> 8) % uint32_t(units.size());
         state = state * 1664525u + 1013904223u;
         uint32_t old_length = 0, new_length = 0;
-        if ((state >> 8) % 3 == 0) {
+
+        // Mostly small edits, and now and then a large one spanning many blocks: a block of lines deleted, or a piece of
+        // the document pasted elsewhere. Large deletions shrink it, so a small document gets the file pasted at its end.
+        uint32_t kind = (state >> 8) % 12;
+        if (units.size() < 2000) {
+            at = uint32_t(units.size());
+            units += document_units;
+            new_length = uint32_t(document_units.size());
+        } else if (kind == 0) {
+            state = state * 1664525u + 1013904223u;
+            old_length = std::min(uint32_t(units.size()) - at, 1 + (state >> 8) % 3000);
+            units.erase(at, old_length);
+        } else if (kind == 1) {
+            state = state * 1664525u + 1013904223u;
+            uint32_t from = (state >> 8) % uint32_t(units.size());
+            state = state * 1664525u + 1013904223u;
+            std::u16string piece = units.substr(from, 1 + (state >> 8) % 2000);
+            units.insert(at, piece);
+            new_length = uint32_t(piece.size());
+        } else if (kind < 5) {
             state = state * 1664525u + 1013904223u;
             old_length = std::min(uint32_t(units.size()) - at, 1 + (state >> 8) % 20);
             units.erase(at, old_length);
@@ -988,6 +1008,14 @@ static int run_reparse_test(const char *path, int edit_count, uint32_t seed)
         if (!is_same_markdown(live, fresh)) {
             std::printf("edit %d at %u (-%u +%u), %s: differs from a whole read\n", edit, at, old_length, new_length, is_partial ? "read in part" : "read whole");
             failures += 1;
+            for (size_t index = 0; index < 12 && (index < live.blocks.size() || index < fresh.blocks.size()); ++index) {
+                const MarkdownBlock *x = index < live.blocks.size() ? &live.blocks[index] : nullptr;
+                const MarkdownBlock *y = index < fresh.blocks.size() ? &fresh.blocks[index] : nullptr;
+                std::printf("    %2zu: in part kind %d at %u-%u parent %u | whole kind %d at %u-%u parent %u\n", index, x ? int(x->kind) : -1,
+                            x ? x->source_start : 0, x ? x->source_end : 0, x ? x->parent : 0, y ? int(y->kind) : -1, y ? y->source_start : 0,
+                            y ? y->source_end : 0, y ? y->parent : 0);
+            }
+            std::printf("    old length %zu\n", units.size() - new_length + old_length);
             parse_markdown_blocks(live, units.data(), uint32_t(units.size()), true);
             if (failures >= 5)
                 break;

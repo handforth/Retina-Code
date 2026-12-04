@@ -131,7 +131,9 @@ void parse_markdown_blocks(MarkdownData &data, const char16_t *units, uint32_t l
 // top-level block of the same kind, so that everything after it reads as it did. That part is read into scratch and
 // takes the old part's place, and the blocks after it move by the edit. Returns false, changing nothing, when the
 // whole document must be read again: the edit is in the first block, or the part holds link reference or footnote
-// definitions, before or after, which reach across the document, or no later block ends it within a few tries.
+// definitions, before or after, which reach across the document, or the document opens with a "---" line that any
+// later one would make front matter, or no later block ends it within a few tries. Front matter is taken as allowed,
+// as the preview reads it.
 bool reparse_markdown_blocks(MarkdownData &data, MarkdownData &scratch, const char16_t *units, uint32_t length, uint32_t start, uint32_t old_length,
                              uint32_t new_length);
 
