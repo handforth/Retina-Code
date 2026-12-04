@@ -53,6 +53,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <utility>
 
 static const QEvent::Type SEARCH_RESULTS_EVENT = QEvent::Type(QEvent::User + 2);    // RunPane's is User + 1
@@ -112,7 +113,12 @@ struct LineSize {
     uint32_t has_formats : 1;    // QSyntaxHighlighter gave the line some formats when it last colored it
     int32_t height;              // the line's height rounded up to whole pixels, as QTextLayout::boundingRect gives it
     float width;                 // QTextLine::naturalTextWidth
+    uint32_t layout_ticket;      // which kept layout holds the line, while that layout still has this ticket; 0 for none
+    uint32_t band_ticket;        // which holds it with its text hidden, for the backgrounds in the extra line height
 };
+
+// How many laid-out lines a view keeps between draws, a few screens' worth: a key shapes only the line it changed.
+static const uint32_t KEPT_LAYOUT_COUNT = 128;
 
 // A run of tokens with equal formats, as QSyntaxHighlighter gave them to a line's layout.
 struct InkRange {
@@ -210,6 +216,13 @@ public:
     // Scrolling and line sizes, as QPlainTextEdit and its document layout kept them.
     uint32_t top_line;
     std::vector<LineSize> line_sizes;
+
+    // Laid-out lines kept between draws, made on the first draw and reused in turn: a line's layout is
+    // kept_layouts[ticket % KEPT_LAYOUT_COUNT] while kept_layout_tickets there still holds its ticket.
+    std::deque<QTextLayout> kept_layouts;
+    std::vector<uint32_t> kept_layout_tickets;
+    uint32_t next_layout_ticket = 1;
+    uint32_t gutter_caret_line = NO_POSITION;    // the caret's line the gutter last drew as the current one
     uint32_t layout_generation;
     qreal layout_width;           // the width lines are laid out for: the viewport's, or 0 before it has one
     qreal widest_width;           // QPlainTextDocumentLayout's maximumWidth
@@ -423,6 +436,7 @@ static QColor editor_color(const TextView &view, Col32 color)
 // text has no colors, only the typing role on its strings and comments.
 static void build_formats(TextView &view)
 {
+    view.kept_layout_tickets.assign(view.kept_layout_tickets.size(), 0);
     const Theme &theme = *view.theme;
     bool plain = view.text.language == Language::Plain;
 
@@ -527,9 +541,13 @@ static void adjust_scrollbars(TextView &view);
 // lines again, measuring each 8 pixels wider than its text instead of the 10 the margins add.
 static void note_line_laid_out(TextView &view, uint32_t line, const QTextLayout &layout)
 {
+    // A line measured again at another height moves the gutter's rows below it.
     LineSize &size = view.line_sizes[line];
+    int32_t old_height = size.height;
     size.generation = view.layout_generation;
     size.height = int32_t(layout.boundingRect().bottom()) + view.extra_line_height - view.extra_line_height / 2;
+    if (old_height != 0 && size.height != old_height)
+        view.gutter->update();
     size.width = float(layout.lineAt(0).naturalTextWidth());
 
     qreal width = size.width + 2 * DOCUMENT_MARGIN;
@@ -554,18 +572,44 @@ static void note_line_laid_out(TextView &view, uint32_t line, const QTextLayout 
         adjust_scrollbars(view);
 }
 
-static void lay_out_and_note(TextView &view, uint32_t line)
+// A line's layout, kept between draws: laid out again, and measured, only when the line is to be laid out again or
+// another line has taken its place among the kept layouts. Text being composed in the line isn't kept. With
+// hides_text, the layout that draws only backgrounds, which the line's own layout measures.
+static QTextLayout &kept_line_layout(TextView &view, uint32_t line, bool hides_text = false)
 {
-    QTextLayout layout(QString(), view.code_font, view.viewport());
-    lay_out_line(view, line, layout);
-    note_line_laid_out(view, line, layout);
+    uint32_t ticket = hides_text ? view.line_sizes[line].band_ticket : view.line_sizes[line].layout_ticket;
+    if (ticket != 0 && view.line_sizes[line].generation == view.layout_generation && view.kept_layout_tickets[ticket % KEPT_LAYOUT_COUNT] == ticket)
+        return view.kept_layouts[ticket % KEPT_LAYOUT_COUNT];
+
+    // A kept layout keeps its glyphs, which a QTextLayout otherwise frees once laid out and shapes again to draw.
+    if (view.kept_layouts.empty()) {
+        for (uint32_t index = 0; index < KEPT_LAYOUT_COUNT; ++index) {
+            view.kept_layouts.emplace_back(QString(), view.code_font, view.viewport());
+            view.kept_layouts.back().setCacheEnabled(true);
+        }
+        view.kept_layout_tickets.assign(KEPT_LAYOUT_COUNT, 0);
+    }
+    ticket = view.next_layout_ticket++;
+    if (ticket == 0)
+        ticket = view.next_layout_ticket++;
+    QTextLayout &layout = view.kept_layouts[ticket % KEPT_LAYOUT_COUNT];
+    layout.setFont(view.code_font);
+    lay_out_line(view, line, layout, hides_text);
+    view.kept_layout_tickets[ticket % KEPT_LAYOUT_COUNT] = composing_on(view, line) ? 0 : ticket;
+    if (hides_text) {
+        view.line_sizes[line].band_ticket = ticket;
+    } else {
+        view.line_sizes[line].layout_ticket = ticket;
+        note_line_laid_out(view, line, layout);
+    }
+    return layout;
 }
 
 // Lays a line out unless it already is, as Qt did whenever it needed a line's size or a QTextCursor moved through it.
 static void lay_out_if_needed(TextView &view, uint32_t line)
 {
     if (view.line_sizes[line].generation != view.layout_generation)
-        lay_out_and_note(view, line);
+        kept_line_layout(view, line);
 }
 
 // The height Qt gave a line's block. The last line's block also holds the bottom margin.
@@ -758,8 +802,7 @@ static QRectF caret_rect_in_content(TextView &view, uint32_t position)
 {
     uint32_t line = line_of_offset(view.text, position);
     qreal top = line_top(view, line);
-    QTextLayout layout(QString(), view.code_font, view.viewport());
-    lay_out_line(view, line, layout);
+    QTextLayout &layout = kept_line_layout(view, line);
 
     int relative = int(position - line_start(view, line));
     if (view.preedit_caret != 0 && composing_on(view, line)) {
@@ -1167,8 +1210,10 @@ static void caret_moved(TextView &view)
     if (!view.editing_completion)
         dismiss_completion(view);
 
+    // The gutter shows the caret's line, and Vim's relative numbers count from it, so only another line redraws it.
     view.viewport()->update();
-    view.gutter->update();
+    if (caret_line(view) != view.gutter_caret_line)
+        view.gutter->update();
     update_input_method(view);
     notify_window(view, VIEW_CARET_MOVED);
 }
@@ -1335,9 +1380,12 @@ static void follow_text_change(TextView &view, TextChange change, bool is_editin
     if (layout_start_line == layout_end_line && !reaches_end && !line_difference) {
         // Qt measured the line to compare heights and then laid it out again, which changed nothing more.
         view.line_sizes[layout_start_line].generation = stale_generation;
-        lay_out_and_note(view, layout_start_line);
+        kept_line_layout(view, layout_start_line);
     } else {
-        for (uint32_t line = layout_start_line; line <= layout_end_line; ++line)
+        // Qt lays the range out again, but the lines in it past the last one colored hold the same text and formats,
+        // so their layouts and sizes stay as they are.
+        uint32_t last_changed_line = qMin(layout_end_line, last_highlighted);
+        for (uint32_t line = layout_start_line; line <= last_changed_line; ++line)
             view.line_sizes[line].generation = stale_generation;
 
         // A different number of lines changes the document's size. The widest line's number moves with the lines
@@ -1381,9 +1429,11 @@ static void follow_text_change(TextView &view, TextChange change, bool is_editin
         }
     }
 
+    // The gutter's rows move when lines come or go; a line's height changing redraws it as the line is measured.
     refresh_bracket_match(view);
     view.viewport()->update();
-    view.gutter->update();
+    if (line_difference || !is_editing_view)
+        view.gutter->update();
 }
 
 // An edit finished, so every view of the document takes it up: the one that made it first, then the others. The
@@ -4369,18 +4419,10 @@ static void paint_text(TextView &view, QPaintEvent *event)
     QPointF side(0.5 / pixel_ratio, 0);
 
     for (uint32_t line = view.top_line; line < line_count(view); ++line) {
-        // A line not laid out yet is laid out once, both to measure it and to draw it.
-        QTextLayout layout(QString(), view.code_font, view.viewport());
-        bool laid_out = view.line_sizes[line].generation != view.layout_generation;
-        if (laid_out) {
-            lay_out_line(view, line, layout);
-            note_line_laid_out(view, line, layout);
-        }
-
+        // A line not laid out yet is laid out once, both to measure it and to draw it, and its layout is kept.
         int height = line_block_height(view, line);
         if (offset.y() + height >= dirty.top() && offset.y() <= dirty.bottom()) {
-            if (!laid_out)
-                lay_out_line(view, line, layout);
+            QTextLayout &layout = kept_line_layout(view, line);
 
             // The current line's background spans the whole row, from the gutter on, under the text and its margin.
             // The row is the line's own height: the last line's block also holds the bottom margin, which stays paper.
@@ -4438,8 +4480,7 @@ static void paint_text(TextView &view, QPaintEvent *event)
             if (view.extra_line_height > 0 && caret_as_block)
                 selections.removeLast();
             if (view.extra_line_height > 0 && !selections.empty()) {
-                QTextLayout band_layout(QString(), view.code_font, view.viewport());
-                lay_out_line(view, line, band_layout, true);
+                QTextLayout &band_layout = kept_line_layout(view, line, true);
                 for (QTextLayout::FormatRange &range : selections)
                     range.format.setForeground(Qt::transparent);
                 int above = view.extra_line_height / 2, below = view.extra_line_height - above;
@@ -4493,6 +4534,7 @@ void TextViewGutter::paintEvent(QPaintEvent *event)
     // the divider. The current line's row is the line's own height, without the bottom margin the last line's block holds.
     QFontMetricsF metrics(view.code_font);
     uint32_t active = caret_line(view);
+    view.gutter_caret_line = active;
     qreal top = content_offset(view).y();
     for (uint32_t line = view.top_line; line < line_count(view) && top <= dirty.bottom(); ++line) {
         int height = line_block_height(view, line);
