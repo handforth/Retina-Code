@@ -213,6 +213,7 @@ struct MarkdownPreview final : QAbstractScrollArea {
     // placing.
     std::vector<MarkdownBlock> old_blocks;
     std::vector<MarkdownPlace> old_places;
+    MarkdownData edited_part;                // the part of the document an edit changed, read again on its own
     std::vector<MarkdownPlacing> placing_stack;
     uint32_t placing_details_depth = 0;      // the <details> open in the source while placing
     uint32_t placing_hidden_depth = 0;       // the depth of the closed one hiding what's placed, or 0
@@ -1984,14 +1985,16 @@ static void update_markdown_preview(MarkdownPreview &preview, TextChange change)
         anchor = change.start;
     bool is_anchored = top_order < preview.flow_end;
 
-    // The blocks read again. The old ones and their places are kept to match against. A link definition or footnote
-    // coming or going can change any leaf's text, so then nothing matches.
+    // The part of the document the edit changed is read again, or the whole document when that part can't be read on
+    // its own. The old blocks and their places are kept to match against. A link definition or footnote coming or
+    // going can change any leaf's text, so then nothing matches.
     size_t old_definitions = data.link_definitions.size();
     uint32_t old_footnotes = data.footnote_count;
-    std::swap(preview.old_blocks, data.blocks);
+    preview.old_blocks.assign(data.blocks.begin(), data.blocks.end());
     std::swap(preview.old_places, preview.places);
     const std::vector<char16_t> &units = preview.document->text.units;
-    parse_markdown_blocks(data, units.data(), uint32_t(units.size()), true);
+    if (!reparse_markdown_blocks(data, preview.edited_part, units.data(), uint32_t(units.size()), change.start, change.old_length, change.new_length))
+        parse_markdown_blocks(data, units.data(), uint32_t(units.size()), true);
     make_drawn_order(preview);
     preview.places.assign(data.blocks.size(), MarkdownPlace{});
     const std::vector<MarkdownBlock> &old_blocks = preview.old_blocks, &new_blocks = data.blocks;

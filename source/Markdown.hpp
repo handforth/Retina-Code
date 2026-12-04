@@ -109,6 +109,7 @@ struct MarkdownData {
     std::unordered_map<uint64_t, uint32_t> footnote_indexes;    // to the footnote's block
     std::vector<char16_t> label_text;
     std::vector<char16_t> definition_text;
+    std::vector<uint32_t> definition_starts;    // where each paragraph holding link reference definitions started
     uint32_t footnote_count;      // footnotes referred to, numbered from 1
 
     // GitHub's extended autolinks: "www.", "http://" and e-mail addresses in plain text. Only CommonMark's own tests
@@ -124,6 +125,15 @@ struct MarkdownData {
 // Reads the units into data, replacing what it held. With allows_front_matter, a document that opens with a "---" line
 // and has another "---" or "..." line later starts with front matter, which CommonMark itself doesn't have.
 void parse_markdown_blocks(MarkdownData &data, const char16_t *units, uint32_t length, bool allows_front_matter);
+
+// After an edit replaced old_length units at start with new_length, reads again only the part of the document it
+// changed: from the top-level block before the edit up to a later top-level block whose first line still starts a
+// top-level block of the same kind, so that everything after it reads as it did. That part is read into scratch and
+// takes the old part's place, and the blocks after it move by the edit. Returns false, changing nothing, when the
+// whole document must be read again: the edit is in the first block, or the part holds link reference or footnote
+// definitions, before or after, which reach across the document, or no later block ends it within a few tries.
+bool reparse_markdown_blocks(MarkdownData &data, MarkdownData &scratch, const char16_t *units, uint32_t length, uint32_t start, uint32_t old_length,
+                             uint32_t new_length);
 
 // Inline styles, which nest.
 enum : uint16_t {

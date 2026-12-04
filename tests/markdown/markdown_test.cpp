@@ -8,6 +8,7 @@
 //   markdown_test speed-file <file.md>                         times parsing a file repeated to 1 MB
 //   markdown_test profile <spec.json>                          where the speed test's time goes, by function
 //   markdown_test fuzz <spec.json> <count> [seed]              mutated examples, checked for a sound tree
+//   markdown_test reparse <file.md> <edits> [seed]             random edits read again in part, checked against whole reads
 //
 // The files next to it: spec.json is CommonMark 0.31.2's examples, from spec.commonmark.org, and gfm-spec.txt is
 // github/cmark-gfm's spec, both CC-BY-SA 4.0 by John MacFarlane and, for the second, GitHub. emoji.json is GitHub's
@@ -885,6 +886,118 @@ static int run_extra_examples()
     return failed;
 }
 
+// Whether two reads of a document agree on everything a reader of the blocks uses. Prints the first difference.
+static bool is_same_markdown(const MarkdownData &a, const MarkdownData &b)
+{
+    if (a.blocks.size() != b.blocks.size() || a.lines.size() != b.lines.size() || a.table_alignments.size() != b.table_alignments.size() ||
+        a.footnote_count != b.footnote_count || a.definition_starts != b.definition_starts || a.link_definitions.size() != b.link_definitions.size()) {
+        std::printf("  counts differ: blocks %zu/%zu, lines %zu/%zu, alignments %zu/%zu, footnotes %u/%u, definitions %zu/%zu\n", a.blocks.size(),
+                    b.blocks.size(), a.lines.size(), b.lines.size(), a.table_alignments.size(), b.table_alignments.size(), a.footnote_count,
+                    b.footnote_count, a.definition_starts.size(), b.definition_starts.size());
+        return false;
+    }
+    for (size_t index = 0; index < a.blocks.size(); ++index) {
+        const MarkdownBlock &x = a.blocks[index], &y = b.blocks[index];
+        bool is_same = x.kind == y.kind && x.heading_level == y.heading_level && x.alert == y.alert && x.parent == y.parent &&
+                       x.next_sibling == y.next_sibling && x.last_child == y.last_child && x.first_line == y.first_line && x.last_line == y.last_line &&
+                       x.source_start == y.source_start && x.source_end == y.source_end && x.lines_first == y.lines_first && x.lines_count == y.lines_count;
+        if (is_same && x.kind == MarkdownBlockKind::List)
+            is_same = x.list.start_number == y.list.start_number && x.list.marker == y.list.marker && x.list.is_ordered == y.list.is_ordered &&
+                      x.list.is_tight == y.list.is_tight;
+        if (is_same && x.kind == MarkdownBlockKind::ListItem)
+            is_same = x.item.task == y.item.task;
+        if (is_same && x.kind == MarkdownBlockKind::CodeBlock)
+            is_same = x.code.fence_char == y.code.fence_char && x.code.fence_length == y.code.fence_length &&
+                      (!x.code.fence_char || (x.code.info_start == y.code.info_start && x.code.info_end == y.code.info_end));
+        if (is_same && x.kind == MarkdownBlockKind::Table)
+            is_same = x.table.alignments_first == y.table.alignments_first && x.table.column_count == y.table.column_count;
+        if (is_same && x.kind == MarkdownBlockKind::FootnoteDefinition)
+            is_same = x.footnote.label_start == y.footnote.label_start && x.footnote.label_end == y.footnote.label_end &&
+                      x.footnote.number == y.footnote.number;
+        if (!is_same) {
+            std::printf("  block %zu differs: kind %d/%d, parent %u/%u, next %u/%u, last child %u/%u, lines %u-%u/%u-%u, source %u-%u/%u-%u, "
+                        "lines_first %u/%u count %u/%u\n",
+                        index, int(x.kind), int(y.kind), x.parent, y.parent, x.next_sibling, y.next_sibling, x.last_child, y.last_child, x.first_line,
+                        x.last_line, y.first_line, y.last_line, x.source_start, x.source_end, y.source_start, y.source_end, x.lines_first,
+                        y.lines_first, x.lines_count, y.lines_count);
+            return false;
+        }
+    }
+    for (size_t index = 0; index < a.lines.size(); ++index) {
+        const MarkdownLine &x = a.lines[index], &y = b.lines[index];
+        if (x.start != y.start || x.end != y.end || x.virtual_spaces != y.virtual_spaces) {
+            std::printf("  line %zu differs: %u-%u/%u-%u\n", index, x.start, x.end, y.start, y.end);
+            return false;
+        }
+    }
+    for (size_t index = 0; index < a.table_alignments.size(); ++index) {
+        if (a.table_alignments[index] != b.table_alignments[index]) {
+            std::printf("  table alignment %zu differs\n", index);
+            return false;
+        }
+    }
+    return true;
+}
+
+// reparse <file.md> <edits> [seed]: random edits to the file repeated ten times, each read again only in the part it
+// changed, checked against reading the whole document; with the share read in part and the time of each way.
+static int run_reparse_test(const char *path, int edit_count, uint32_t seed)
+{
+    std::string document = read_entire_file(path);
+    std::string all;
+    for (int copy = 0; copy < 10; ++copy)
+        all += document + "\n";
+    std::u16string units = utf8_to_utf16(all);
+
+    static const char16_t *const PIECES[] = {u"a", u" ", u"\n", u"\n\n", u"# ", u"- ", u"> ", u"`", u"```", u"|", u"*", u"1. ", u"[^1]", u"    ",
+                                             u"\t", u"===", u"---", u"<details>\n", u"</details>\n", u"[x]: /url\n", u"| a | b |\n|---|---|\n", u"~~~"};
+    MarkdownData live, scratch, fresh;
+    parse_markdown_blocks(live, units.data(), uint32_t(units.size()), true);
+    uint32_t state = seed;
+    int partial = 0, failures = 0;
+    double partial_time = 0, full_time = 0;
+    for (int edit = 0; edit < edit_count; ++edit) {
+        state = state * 1664525u + 1013904223u;
+        uint32_t at = (state >> 8) % uint32_t(units.size());
+        state = state * 1664525u + 1013904223u;
+        uint32_t old_length = 0, new_length = 0;
+        if ((state >> 8) % 3 == 0) {
+            state = state * 1664525u + 1013904223u;
+            old_length = std::min(uint32_t(units.size()) - at, 1 + (state >> 8) % 20);
+            units.erase(at, old_length);
+        } else {
+            state = state * 1664525u + 1013904223u;
+            std::u16string piece = PIECES[(state >> 8) % (sizeof PIECES / sizeof PIECES[0])];
+            units.insert(at, piece);
+            new_length = uint32_t(piece.size());
+        }
+
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        bool is_partial = reparse_markdown_blocks(live, scratch, units.data(), uint32_t(units.size()), at, old_length, new_length);
+        if (!is_partial)
+            parse_markdown_blocks(live, units.data(), uint32_t(units.size()), true);
+        std::chrono::steady_clock::time_point read = std::chrono::steady_clock::now();
+        parse_markdown_blocks(fresh, units.data(), uint32_t(units.size()), true);
+        std::chrono::steady_clock::time_point done = std::chrono::steady_clock::now();
+        if (is_partial) {
+            partial += 1;
+            partial_time += std::chrono::duration<double, std::milli>(read - start).count();
+            full_time += std::chrono::duration<double, std::milli>(done - read).count();
+        }
+
+        if (!is_same_markdown(live, fresh)) {
+            std::printf("edit %d at %u (-%u +%u), %s: differs from a whole read\n", edit, at, old_length, new_length, is_partial ? "read in part" : "read whole");
+            failures += 1;
+            parse_markdown_blocks(live, units.data(), uint32_t(units.size()), true);
+            if (failures >= 5)
+                break;
+        }
+    }
+    std::printf("%d edits to %zu units: %d read in part, %d failures; a part read %.3f ms on average, the whole %.3f ms\n", edit_count, units.size(),
+                partial, failures, partial ? partial_time / partial : 0.0, partial ? full_time / partial : 0.0);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && std::strcmp(argv[1], "extra") == 0)
@@ -898,6 +1011,8 @@ int main(int argc, char **argv)
         return fuzz_failures ? 1 : 0;
     }
 
+    if (argc >= 4 && std::strcmp(argv[1], "reparse") == 0)
+        return run_reparse_test(argv[2], std::atoi(argv[3]), argc >= 5 ? uint32_t(std::atoi(argv[4])) : 1);
     if (argc >= 3 && std::strcmp(argv[1], "profile") == 0) {
         std::vector<SpecExample> examples;
         read_commonmark_spec(read_entire_file(argv[2]), examples);

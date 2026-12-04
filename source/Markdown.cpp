@@ -1151,6 +1151,8 @@ static bool read_paragraph_definitions(MarkdownParse &parse, uint32_t paragraph)
         return true;
     join_leaf_lines(data, parse.line.units, &data.lines[block.lines_first], block.lines_count);
     uint32_t consumed = read_link_definitions(data);
+    if (consumed > 0)
+        data.definition_starts.push_back(block.source_start);
 
     // Definitions end at a line's start, so whole lines go.
     uint32_t consumed_lines = 0;
@@ -1509,11 +1511,16 @@ static void parse_line(MarkdownParse &parse)
             if (paragraph.lines_count == 1) {
                 data.blocks[container].kind = MarkdownBlockKind::Table;
             } else {
-                data.blocks[container].lines_count -= 1;
+                // The paragraph ends a line before, and the table starts on the header's line, the one before this.
+                MarkdownBlock &shortened = data.blocks[container];
+                shortened.lines_count -= 1;
+                shortened.last_line -= 1;
+                shortened.source_end = data.lines[header - 1].end;
                 uint32_t parent = close_tip(parse);
                 container = add_block(parse, parent, MarkdownBlockKind::Table, data.lines[header].start);
                 data.blocks[container].lines_first = header;
                 data.blocks[container].lines_count = 1;
+                data.blocks[container].first_line = line.line_number - 1;
             }
             data.blocks[container].table.alignments_first = alignments_first;
             data.blocks[container].table.column_count = columns;
@@ -1601,7 +1608,10 @@ static bool is_front_matter_fence(const char16_t *units, uint32_t start, uint32_
     return true;
 }
 
-void parse_markdown_blocks(MarkdownData &data, const char16_t *units, uint32_t length, bool allows_front_matter)
+// Reads the units from start to length, whole lines, the first of them line_number, as a document's blocks into data,
+// which it clears.
+static void read_markdown_block_range(MarkdownData &data, const char16_t *units, uint32_t start, uint32_t length, uint32_t line_number,
+                                      bool allows_front_matter)
 {
     data.blocks.clear();
     data.lines.clear();
@@ -1612,6 +1622,7 @@ void parse_markdown_blocks(MarkdownData &data, const char16_t *units, uint32_t l
     data.footnote_indexes.clear();
     data.label_text.clear();
     data.definition_text.clear();
+    data.definition_starts.clear();
     data.footnote_count = 0;
 
     MarkdownBlock document = {};
@@ -1620,13 +1631,14 @@ void parse_markdown_blocks(MarkdownData &data, const char16_t *units, uint32_t l
     document.parent = NO_MARKDOWN_BLOCK;
     document.next_sibling = NO_MARKDOWN_BLOCK;
     document.last_child = NO_MARKDOWN_BLOCK;
+    document.source_start = start;
     document.source_end = length;
     data.blocks.push_back(document);
 
     MarkdownParse parse = {data, {}, 0};
     MarkdownLineState &line = parse.line;
     line.units = units;
-    uint32_t line_start = 0, line_number = 0;
+    uint32_t line_start = start;
 
     // Front matter: everything from a first "---" line to the next "---" or "..." line, when there is one.
     if (allows_front_matter) {
@@ -1682,14 +1694,24 @@ void parse_markdown_blocks(MarkdownData &data, const char16_t *units, uint32_t l
         line_number += 1;
     }
 
-    // The end closes every open block, the document last.
+    // The end closes every open block, the document last, which spans every line.
     line.line_start = length + 1;
     while (parse.tip != 0)
         close_tip(parse);
     finish_block(parse, 0);
+    data.blocks[0].source_end = length;
+    data.blocks[0].last_line = line_number > 0 ? line_number - 1 : 0;
+}
 
-    // Footnotes are numbered in the order of their first reference, as GitHub numbers them. A reference is
-    // "[^label]" in a paragraph, heading or table, where a definition of the label exists.
+// Footnotes are numbered in the order of their first reference, as GitHub numbers them. A reference is "[^label]" in a
+// paragraph, heading or table, where a definition of the label exists.
+static void number_footnotes(MarkdownData &data, const char16_t *units)
+{
+    data.footnote_count = 0;
+    for (uint32_t index = 0; !data.footnote_indexes.empty() && index < data.blocks.size(); ++index) {
+        if (data.blocks[index].kind == MarkdownBlockKind::FootnoteDefinition)
+            data.blocks[index].footnote.number = 0;
+    }
     for (uint32_t index = 0; !data.footnote_indexes.empty() && index < data.blocks.size(); ++index) {
         const MarkdownBlock &block = data.blocks[index];
         if (block.kind != MarkdownBlockKind::Paragraph && block.kind != MarkdownBlockKind::Heading && block.kind != MarkdownBlockKind::Table)
@@ -1712,6 +1734,202 @@ void parse_markdown_blocks(MarkdownData &data, const char16_t *units, uint32_t l
             }
         }
     }
+}
+
+void parse_markdown_blocks(MarkdownData &data, const char16_t *units, uint32_t length, bool allows_front_matter)
+{
+    read_markdown_block_range(data, units, 0, length, 0, allows_front_matter);
+    number_footnotes(data, units);
+}
+
+// The start of the line holding an offset.
+static uint32_t find_line_start(const char16_t *units, uint32_t at)
+{
+    while (at > 0 && units[at - 1] != u'\n')
+        at -= 1;
+    return at;
+}
+
+// Where the table alignments of the first table at or after a block start, or the end of them when there's none.
+static uint32_t find_table_alignments(const MarkdownData &data, uint32_t from)
+{
+    for (uint32_t index = from; index < data.blocks.size(); ++index) {
+        if (data.blocks[index].kind == MarkdownBlockKind::Table)
+            return data.blocks[index].table.alignments_first;
+    }
+    return uint32_t(data.table_alignments.size());
+}
+
+static uint32_t shift(uint32_t value, int64_t by)
+{
+    return uint32_t(int64_t(value) + by);
+}
+
+bool reparse_markdown_blocks(MarkdownData &data, MarkdownData &scratch, const char16_t *units, uint32_t length, uint32_t start, uint32_t old_length,
+                             uint32_t new_length)
+{
+    std::vector<MarkdownBlock> &blocks = data.blocks;
+    uint32_t old_end = start + old_length, new_end = start + new_length;
+    int64_t unit_shift = int64_t(new_length) - int64_t(old_length);
+
+    // The part starts at the top-level block before the one holding the edit's start, whose first line the edit can't
+    // have changed, nor how the lines before it read.
+    uint32_t prior = NO_MARKDOWN_BLOCK, before = NO_MARKDOWN_BLOCK, holding = NO_MARKDOWN_BLOCK;
+    for (uint32_t each = blocks.size() > 1 ? 1 : NO_MARKDOWN_BLOCK; each != NO_MARKDOWN_BLOCK && blocks[each].source_start <= start;
+         each = blocks[each].next_sibling) {
+        prior = before;
+        before = holding;
+        holding = each;
+    }
+    if (before == NO_MARKDOWN_BLOCK || blocks[before].kind == MarkdownBlockKind::FrontMatter)
+        return false;
+    uint32_t read_start = find_line_start(units, blocks[before].source_start);
+    uint32_t first_line = blocks[before].first_line;
+
+    // The part ends at a later top-level block whose first line is wholly after the edit, when reading up to that line
+    // starts a top-level block there of the same kind. Then it reads as it did, and so does everything after it.
+    uint32_t candidate = blocks[holding].next_sibling;
+    uint32_t candidate_line = 0;
+    uint32_t last = NO_MARKDOWN_BLOCK;
+    for (int tries = 0; candidate != NO_MARKDOWN_BLOCK && tries < 4; candidate = blocks[candidate].next_sibling) {
+        uint32_t candidate_start = shift(blocks[candidate].source_start, unit_shift);
+        candidate_line = find_line_start(units, candidate_start);
+        if (blocks[candidate].source_start <= old_end || candidate_line <= new_end)
+            continue;
+        tries += 1;
+
+        uint32_t probe_end = candidate_start;
+        while (probe_end < length && units[probe_end] != u'\n')
+            probe_end += 1;
+        read_markdown_block_range(scratch, units, read_start, probe_end, first_line, false);
+        last = scratch.blocks.size() > 1 ? 1 : NO_MARKDOWN_BLOCK;
+        while (last != NO_MARKDOWN_BLOCK && scratch.blocks[last].next_sibling != NO_MARKDOWN_BLOCK)
+            last = scratch.blocks[last].next_sibling;
+        if (last != NO_MARKDOWN_BLOCK && scratch.blocks[last].source_start == candidate_start && scratch.blocks[last].kind == blocks[candidate].kind)
+            break;
+        last = NO_MARKDOWN_BLOCK;
+    }
+    // With no later block, the part runs to the document's end.
+    bool is_to_end = last == NO_MARKDOWN_BLOCK;
+    if (is_to_end && candidate != NO_MARKDOWN_BLOCK)
+        return false;
+    if (is_to_end) {
+        read_markdown_block_range(scratch, units, read_start, length, first_line, false);
+        last = uint32_t(scratch.blocks.size());
+        candidate = uint32_t(blocks.size());
+    }
+
+    // Definitions in the old part or the new reach across the document, so it's read whole.
+    if (!scratch.link_definitions.empty() || !scratch.footnote_indexes.empty())
+        return false;
+    for (uint32_t each = before; each < candidate; ++each) {
+        if (blocks[each].kind == MarkdownBlockKind::FootnoteDefinition)
+            return false;
+    }
+    uint32_t old_candidate_start = is_to_end ? UINT32_MAX : blocks[candidate].source_start;
+    for (uint32_t definition : data.definition_starts) {
+        if (definition >= blocks[before].source_start && definition < old_candidate_start)
+            return false;
+    }
+
+    // What the old part holds, and how far what follows it moves: blocks, lines, table alignments and line numbers.
+    // Every block's lines start where the lines stood when it was made, so a part's lines run from its first block's
+    // start to the next part's.
+    uint32_t new_count = last - 1;
+    uint32_t lines_begin = blocks[before].lines_first;
+    uint32_t lines_end = is_to_end ? uint32_t(data.lines.size()) : blocks[candidate].lines_first;
+    uint32_t new_lines_end = is_to_end ? uint32_t(scratch.lines.size()) : scratch.blocks[last].lines_first;
+    uint32_t alignments_begin = find_table_alignments(data, before), alignments_end = find_table_alignments(data, candidate);
+    uint32_t new_alignments_end = find_table_alignments(scratch, last);
+    uint32_t candidate_first_line = first_line;
+    for (uint32_t at = read_start; at < candidate_line; ++at)
+        candidate_first_line += units[at] == u'\n' ? 1 : 0;
+    int64_t index_shift = int64_t(new_count) - int64_t(candidate - before);
+    int64_t line_shift = is_to_end ? 0 : int64_t(candidate_first_line) - int64_t(blocks[candidate].first_line);
+    int64_t lines_shift = int64_t(new_lines_end) - int64_t(lines_end - lines_begin);
+    int64_t alignments_shift = int64_t(new_alignments_end) - int64_t(alignments_end - alignments_begin);
+
+    // The blocks after the part move.
+    for (uint32_t each = candidate; each < blocks.size(); ++each) {
+        MarkdownBlock &block = blocks[each];
+        block.source_start = shift(block.source_start, unit_shift);
+        block.source_end = shift(block.source_end, unit_shift);
+        block.first_line = shift(block.first_line, line_shift);
+        block.last_line = shift(block.last_line, line_shift);
+        block.lines_first = shift(block.lines_first, lines_shift);
+        if (block.parent != 0)
+            block.parent = shift(block.parent, index_shift);
+        if (block.next_sibling != NO_MARKDOWN_BLOCK)
+            block.next_sibling = shift(block.next_sibling, index_shift);
+        if (block.last_child != NO_MARKDOWN_BLOCK)
+            block.last_child = shift(block.last_child, index_shift);
+        if (block.kind == MarkdownBlockKind::Table)
+            block.table.alignments_first = shift(block.table.alignments_first, alignments_shift);
+        if (block.kind == MarkdownBlockKind::CodeBlock && block.code.fence_char) {
+            block.code.info_start = shift(block.code.info_start, unit_shift);
+            block.code.info_end = shift(block.code.info_end, unit_shift);
+        }
+        if (block.kind == MarkdownBlockKind::FootnoteDefinition) {
+            block.footnote.label_start = shift(block.footnote.label_start, unit_shift);
+            block.footnote.label_end = shift(block.footnote.label_end, unit_shift);
+        }
+    }
+    for (uint32_t each = lines_end; each < data.lines.size(); ++each) {
+        data.lines[each].start = shift(data.lines[each].start, unit_shift);
+        data.lines[each].end = shift(data.lines[each].end, unit_shift);
+    }
+    for (uint32_t &definition : data.definition_starts) {
+        if (definition >= old_candidate_start)
+            definition = shift(definition, unit_shift);
+    }
+    for (std::pair<const uint64_t, uint32_t> &footnote : data.footnote_indexes) {
+        if (footnote.second >= candidate)
+            footnote.second = shift(footnote.second, index_shift);
+    }
+    // The document spans every line, as the part read to the end does, or as it did, moved by the edit.
+    blocks[0].source_end = length;
+    blocks[0].last_line = is_to_end ? scratch.blocks[0].last_line : shift(blocks[0].last_line, line_shift);
+    if (!is_to_end)
+        blocks[0].last_child = shift(blocks[0].last_child, index_shift);
+
+    // The new part's blocks, linked from the scratch document's places to here: its last top-level block to the
+    // block after the part.
+    for (uint32_t each = 1; each < last; ++each) {
+        MarkdownBlock &block = scratch.blocks[each];
+        if (block.parent != 0)
+            block.parent = block.parent - 1 + before;
+        if (block.next_sibling == last)
+            block.next_sibling = before + new_count;
+        else if (block.next_sibling != NO_MARKDOWN_BLOCK)
+            block.next_sibling = block.next_sibling - 1 + before;
+        if (block.last_child != NO_MARKDOWN_BLOCK)
+            block.last_child = block.last_child - 1 + before;
+        block.lines_first += lines_begin;
+        if (block.kind == MarkdownBlockKind::Table)
+            block.table.alignments_first += alignments_begin;
+    }
+    blocks.erase(blocks.begin() + before, blocks.begin() + candidate);
+    blocks.insert(blocks.begin() + before, scratch.blocks.begin() + 1, scratch.blocks.begin() + last);
+    data.lines.erase(data.lines.begin() + lines_begin, data.lines.begin() + lines_end);
+    data.lines.insert(data.lines.begin() + lines_begin, scratch.lines.begin(), scratch.lines.begin() + new_lines_end);
+    data.table_alignments.erase(data.table_alignments.begin() + alignments_begin, data.table_alignments.begin() + alignments_end);
+    data.table_alignments.insert(data.table_alignments.begin() + alignments_begin, scratch.table_alignments.begin(),
+                                 scratch.table_alignments.begin() + new_alignments_end);
+
+    // A part running to the end ends the document: its last top-level block is the document's last, or the block
+    // before the part when the part is now empty.
+    if (is_to_end && new_count > 0) {
+        uint32_t last_top = before;
+        while (blocks[last_top].next_sibling != NO_MARKDOWN_BLOCK)
+            last_top = blocks[last_top].next_sibling;
+        blocks[0].last_child = last_top;
+    } else if (is_to_end) {
+        if (prior != NO_MARKDOWN_BLOCK)
+            blocks[prior].next_sibling = NO_MARKDOWN_BLOCK;
+        blocks[0].last_child = prior;
+    }
+    number_footnotes(data, units);
+    return true;
 }
 
 //
